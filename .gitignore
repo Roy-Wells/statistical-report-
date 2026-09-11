@@ -1,0 +1,11 @@
+.venv/
+backend/data/
+backend/.env
+ui-prototype/.env.local
+ui-prototype/dist/
+ui-prototype/.vinext/
+ui-prototype/.wrangler/
+__pycache__/
+*.pyc
+*.egg-info/
+.DS_Store

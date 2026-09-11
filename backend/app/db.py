@@ -1,0 +1,443 @@
+from __future__ import annotations
+
+import json
+import sqlite3
+from contextlib import contextmanager
+from datetime import datetime, timedelta
+from typing import Any, Iterator
+from zoneinfo import ZoneInfo
+
+from .config import DB_PATH, TIMEZONE, ensure_directories
+from .security import hash_password
+
+
+def now_text() -> str:
+    return datetime.now(ZoneInfo(TIMEZONE)).isoformat(timespec="seconds")
+
+
+@contextmanager
+def connection() -> Iterator[sqlite3.Connection]:
+    ensure_directories()
+    conn = sqlite3.connect(DB_PATH, timeout=30)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys = ON")
+    conn.execute("PRAGMA journal_mode = WAL")
+    try:
+        yield conn
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def rows_to_dicts(rows: list[sqlite3.Row]) -> list[dict[str, Any]]:
+    return [dict(row) for row in rows]
+
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS departments (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  name TEXT NOT NULL UNIQUE,
+  status TEXT NOT NULL DEFAULT 'active',
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS users (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  username TEXT NOT NULL UNIQUE,
+  display_name TEXT NOT NULL,
+  password_hash TEXT NOT NULL,
+  role TEXT NOT NULL CHECK(role IN ('admin','designer','viewer')),
+  department_id INTEGER NOT NULL REFERENCES departments(id),
+  status TEXT NOT NULL DEFAULT 'active',
+  must_change_password INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS data_tables (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  name TEXT NOT NULL UNIQUE,
+  source_file TEXT NOT NULL,
+  source_sheet TEXT,
+  physical_table TEXT NOT NULL UNIQUE,
+  owner_department_id INTEGER REFERENCES departments(id),
+  unique_field_id INTEGER,
+  row_count INTEGER NOT NULL DEFAULT 0,
+  column_count INTEGER NOT NULL DEFAULT 0,
+  status TEXT NOT NULL DEFAULT 'ready',
+  version INTEGER NOT NULL DEFAULT 1,
+  created_by INTEGER REFERENCES users(id),
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  deleted_at TEXT
+);
+CREATE TABLE IF NOT EXISTS table_fields (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  table_id INTEGER NOT NULL REFERENCES data_tables(id),
+  display_name TEXT NOT NULL,
+  original_name TEXT NOT NULL,
+  internal_name TEXT NOT NULL,
+  data_type TEXT NOT NULL,
+  date_format TEXT,
+  ordinal INTEGER NOT NULL,
+  UNIQUE(table_id, internal_name),
+  UNIQUE(table_id, display_name)
+);
+CREATE TABLE IF NOT EXISTS imports (
+  id TEXT PRIMARY KEY,
+  filename TEXT NOT NULL,
+  stored_path TEXT NOT NULL,
+  size_bytes INTEGER NOT NULL,
+  status TEXT NOT NULL,
+  progress INTEGER NOT NULL DEFAULT 0,
+  inspection_json TEXT,
+  result_json TEXT,
+  error_message TEXT,
+  created_by INTEGER REFERENCES users(id),
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS table_permissions (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  department_id INTEGER NOT NULL REFERENCES departments(id),
+  table_id INTEGER NOT NULL REFERENCES data_tables(id),
+  UNIQUE(department_id, table_id)
+);
+CREATE TABLE IF NOT EXISTS row_permissions (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  department_id INTEGER NOT NULL REFERENCES departments(id),
+  table_id INTEGER NOT NULL REFERENCES data_tables(id),
+  city_field TEXT,
+  cities_json TEXT NOT NULL DEFAULT '[]',
+  county_field TEXT,
+  counties_json TEXT NOT NULL DEFAULT '[]',
+  UNIQUE(department_id, table_id)
+);
+CREATE TABLE IF NOT EXISTS relations (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  name TEXT NOT NULL,
+  main_table_id INTEGER NOT NULL REFERENCES data_tables(id),
+  related_table_id INTEGER NOT NULL REFERENCES data_tables(id),
+  main_field_id INTEGER NOT NULL REFERENCES table_fields(id),
+  related_field_id INTEGER NOT NULL REFERENCES table_fields(id),
+  relation_type TEXT NOT NULL,
+  join_type TEXT NOT NULL DEFAULT 'left',
+  match_rate REAL NOT NULL DEFAULT 0,
+  risk_level TEXT NOT NULL DEFAULT 'normal',
+  status TEXT NOT NULL DEFAULT 'active',
+  created_by INTEGER REFERENCES users(id),
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  deleted_at TEXT
+);
+CREATE TABLE IF NOT EXISTS formulas (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  name TEXT NOT NULL UNIQUE,
+  expression TEXT NOT NULL,
+  ast_json TEXT NOT NULL,
+  output_type TEXT NOT NULL,
+  display_format TEXT NOT NULL,
+  calculation_level TEXT NOT NULL,
+  table_id INTEGER REFERENCES data_tables(id),
+  created_by INTEGER REFERENCES users(id),
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  deleted_at TEXT
+);
+CREATE TABLE IF NOT EXISTS reports (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  name TEXT NOT NULL,
+  description TEXT NOT NULL DEFAULT '',
+  owner_department_id INTEGER REFERENCES departments(id),
+  created_by INTEGER REFERENCES users(id),
+  status TEXT NOT NULL DEFAULT 'draft',
+  current_draft_version INTEGER,
+  current_published_version INTEGER,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  deleted_at TEXT
+);
+CREATE TABLE IF NOT EXISTS report_versions (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  report_id INTEGER NOT NULL REFERENCES reports(id),
+  version_number INTEGER NOT NULL,
+  status TEXT NOT NULL,
+  config_json TEXT NOT NULL,
+  created_by INTEGER REFERENCES users(id),
+  created_at TEXT NOT NULL,
+  published_at TEXT,
+  UNIQUE(report_id, version_number)
+);
+CREATE TABLE IF NOT EXISTS report_permissions (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  department_id INTEGER NOT NULL REFERENCES departments(id),
+  report_id INTEGER NOT NULL REFERENCES reports(id),
+  UNIQUE(department_id, report_id)
+);
+CREATE TABLE IF NOT EXISTS audit_logs (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  user_id INTEGER,
+  department_id INTEGER,
+  action TEXT NOT NULL,
+  object_type TEXT NOT NULL,
+  object_id TEXT,
+  result TEXT NOT NULL,
+  ip_address TEXT,
+  summary TEXT,
+  created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS recycle_bin (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  object_type TEXT NOT NULL,
+  object_id INTEGER NOT NULL,
+  object_name TEXT NOT NULL,
+  deleted_by INTEGER REFERENCES users(id),
+  deleted_at TEXT NOT NULL,
+  expires_at TEXT NOT NULL,
+  UNIQUE(object_type, object_id)
+);
+CREATE TABLE IF NOT EXISTS ai_configs (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  user_id INTEGER NOT NULL UNIQUE REFERENCES users(id),
+  provider TEXT NOT NULL,
+  base_url TEXT NOT NULL,
+  model TEXT NOT NULL,
+  encrypted_api_key TEXT NOT NULL,
+  enabled INTEGER NOT NULL DEFAULT 1,
+  updated_at TEXT NOT NULL
+);
+"""
+
+
+DEMO_FIELDS = [
+    ("工单流水号", "text"),
+    ("地市", "text"),
+    ("区县", "text"),
+    ("建单时间", "datetime"),
+    ("归档时间", "datetime"),
+    ("工单环节", "text"),
+    ("工单状态", "text"),
+    ("操作人", "text"),
+    ("代维公司", "text"),
+    ("操作人联系方式", "text"),
+    ("建单人账号", "text"),
+    ("建单人姓名", "text"),
+    ("接单时间", "datetime"),
+    ("接单时限", "datetime"),
+    ("完成时限", "datetime"),
+    ("是否超时", "boolean"),
+    ("业务接入号(宽带上网账号)", "text"),
+    ("受理号码", "text"),
+    ("联系电话", "text"),
+    ("安装地址", "text"),
+    ("服务项目", "text"),
+    ("服务小类", "text"),
+]
+
+
+def init_database() -> None:
+    ensure_directories()
+    with connection() as conn:
+        conn.executescript(SCHEMA)
+        _seed(conn)
+        _migrate(conn)
+
+
+def _migrate(conn: sqlite3.Connection) -> None:
+    """Apply small idempotent local-development migrations."""
+    report = conn.execute(
+        "SELECT current_published_version FROM reports WHERE name='线下工单响应表'"
+    ).fetchone()
+    if not report or not report["current_published_version"]:
+        return
+    version = conn.execute(
+        "SELECT id,config_json FROM report_versions WHERE id=?",
+        (report["current_published_version"],),
+    ).fetchone()
+    config = json.loads(version["config_json"])
+    formulas = {
+        row["name"]: row["id"]
+        for row in conn.execute(
+            "SELECT id,name FROM formulas WHERE table_id=(SELECT id FROM data_tables WHERE name='线下工单')"
+        )
+    }
+    changed = False
+    for component in config.get("components", []):
+        if component.get("id") == "chart-city":
+            total_id = formulas.get("工单总数")
+            if total_id and total_id not in component.get("formula_ids", []):
+                component["formula_ids"] = [total_id, *component.get("formula_ids", [])]
+                changed = True
+    if changed:
+        conn.execute(
+            "UPDATE report_versions SET config_json=? WHERE id=?",
+            (json.dumps(config, ensure_ascii=False), version["id"]),
+        )
+
+
+def _seed(conn: sqlite3.Connection) -> None:
+    if conn.execute("SELECT COUNT(*) FROM departments").fetchone()[0]:
+        return
+    now = now_text()
+    departments = ["数据管理部", "网络运营部", "客户服务部"]
+    conn.executemany(
+        "INSERT INTO departments(name,status,created_at,updated_at) VALUES(?,?,?,?)",
+        [(name, "active", now, now) for name in departments],
+    )
+    dept_ids = {
+        row["name"]: row["id"] for row in conn.execute("SELECT id,name FROM departments")
+    }
+    users = [
+        ("admin", "系统管理员", "admin", "数据管理部", "Admin@123"),
+        ("designer", "报表设计员", "designer", "网络运营部", "Designer@123"),
+        ("viewer", "运营查看员", "viewer", "客户服务部", "Viewer@123"),
+    ]
+    for username, display_name, role, dept, password in users:
+        conn.execute(
+            """INSERT INTO users(username,display_name,password_hash,role,department_id,status,
+               must_change_password,created_at,updated_at) VALUES(?,?,?,?,?,'active',0,?,?)""",
+            (username, display_name, hash_password(password), role, dept_ids[dept], now, now),
+        )
+    admin_id = conn.execute("SELECT id FROM users WHERE username='admin'").fetchone()[0]
+    physical = "dataset_1"
+    conn.execute(
+        """INSERT INTO data_tables(name,source_file,source_sheet,physical_table,
+           owner_department_id,row_count,column_count,status,created_by,created_at,updated_at)
+           VALUES(?,?,?,?,?,12,22,'ready',?,?,?)""",
+        ("线下工单", "线下工单示例.xlsx", "工单明细", physical, dept_ids["网络运营部"], admin_id, now, now),
+    )
+    table_id = conn.execute("SELECT id FROM data_tables WHERE name='线下工单'").fetchone()[0]
+    for ordinal, (name, data_type) in enumerate(DEMO_FIELDS):
+        cursor = conn.execute(
+            """INSERT INTO table_fields(table_id,display_name,original_name,internal_name,
+               data_type,date_format,ordinal) VALUES(?,?,?,?,?,?,?)""",
+            (table_id, name, name, f"c_{ordinal + 1}", data_type, "YYYY-MM-DD HH:mm:ss" if data_type == "datetime" else None, ordinal),
+        )
+        if name == "工单流水号":
+            conn.execute("UPDATE data_tables SET unique_field_id=? WHERE id=?", (cursor.lastrowid, table_id))
+    columns = ",".join(f'"c_{i + 1}" TEXT' for i in range(len(DEMO_FIELDS)))
+    conn.execute(f'CREATE TABLE IF NOT EXISTS "{physical}" (_row_id INTEGER PRIMARY KEY AUTOINCREMENT,{columns})')
+    base = datetime.now(ZoneInfo(TIMEZONE)).replace(minute=0, second=0, microsecond=0)
+    cities = [("杭州市", "西湖区"), ("杭州市", "余杭区"), ("宁波市", "鄞州区"), ("温州市", "鹿城区")]
+    demo_rows: list[list[Any]] = []
+    for index in range(12):
+        city, county = cities[index % len(cities)]
+        created = base - timedelta(days=72 - index * 6)
+        deadline = created + timedelta(hours=24)
+        archived = None if index in (2, 9) else deadline + timedelta(hours=(-5 if index % 4 else 3))
+        is_overdue = (archived or base) > deadline
+        demo_rows.append([
+            f"WO2026{index + 1:04d}", city, county, created.isoformat(sep=" ", timespec="seconds"),
+            archived.isoformat(sep=" ", timespec="seconds") if archived else None,
+            "归档" if archived else "处理中", "已完成" if archived else "处理中",
+            ["张伟", "李娜", "王强"][index % 3], ["启明代维", "卓越网络"][index % 2],
+            f"1380000{index:04d}", f"u{100 + index}", ["陈晨", "周宁", "何敏"][index % 3],
+            (created + timedelta(hours=1)).isoformat(sep=" ", timespec="seconds"),
+            (created + timedelta(hours=2)).isoformat(sep=" ", timespec="seconds"),
+            deadline.isoformat(sep=" ", timespec="seconds"), "是" if is_overdue else "否",
+            f"KD{880000 + index}", f"SL{660000 + index}", f"1390000{index:04d}",
+            f"{city}{county}示例路{index + 1}号", "家庭宽带", "故障处理",
+        ])
+    placeholders = ",".join("?" for _ in DEMO_FIELDS)
+    conn.executemany(
+        f'INSERT INTO "{physical}" ({",".join(f"c_{i + 1}" for i in range(len(DEMO_FIELDS)))}) VALUES({placeholders})',
+        demo_rows,
+    )
+    for department_id in dept_ids.values():
+        conn.execute(
+            "INSERT INTO table_permissions(department_id,table_id) VALUES(?,?)",
+            (department_id, table_id),
+        )
+    formula_specs = [
+        (
+            "工单总数", "COUNT_DISTINCT(工单流水号)",
+            {"type": "function", "name": "COUNT_DISTINCT", "args": [{"type": "field", "name": "工单流水号"}]},
+            "number", "number",
+        ),
+        (
+            "线下工单超时数", "COUNT_DISTINCT(工单流水号, COALESCE(归档时间, NOW()) > 完成时限)",
+            {"type": "function", "name": "COUNT_DISTINCT", "args": [{"type": "field", "name": "工单流水号"}, {"type": "binary", "op": ">", "left": {"type": "function", "name": "COALESCE", "args": [{"type": "field", "name": "归档时间"}, {"type": "function", "name": "NOW", "args": []}]}, "right": {"type": "field", "name": "完成时限"}}]},
+            "number", "number",
+        ),
+        (
+            "线下工单及时率", "COUNT_DISTINCT(工单流水号, COALESCE(归档时间, NOW()) <= 完成时限) / COUNT_DISTINCT(工单流水号)",
+            {"type": "binary", "op": "/", "left": {"type": "function", "name": "COUNT_DISTINCT", "args": [{"type": "field", "name": "工单流水号"}, {"type": "binary", "op": "<=", "left": {"type": "function", "name": "COALESCE", "args": [{"type": "field", "name": "归档时间"}, {"type": "function", "name": "NOW", "args": []}]}, "right": {"type": "field", "name": "完成时限"}}]}, "right": {"type": "function", "name": "COUNT_DISTINCT", "args": [{"type": "field", "name": "工单流水号"}]}},
+            "number", "percent",
+        ),
+    ]
+    formula_ids: dict[str, int] = {}
+    for name, expression, ast, output_type, display_format in formula_specs:
+        cursor = conn.execute(
+            """INSERT INTO formulas(name,expression,ast_json,output_type,display_format,
+               calculation_level,table_id,created_by,created_at,updated_at)
+               VALUES(?,?,?,?,?,'aggregate',?,?,?,?)""",
+            (name, expression, json.dumps(ast, ensure_ascii=False), output_type, display_format, table_id, admin_id, now, now),
+        )
+        formula_ids[name] = cursor.lastrowid
+    report_config = {
+        "data_table_id": table_id,
+        "global_filters": ["建单时间", "地市", "区县", "工单状态"],
+        "components": [
+            {"id": "kpi-total", "type": "metric", "title": "工单总数", "formula_id": formula_ids["工单总数"], "x": 0, "y": 0, "w": 3, "h": 2},
+            {"id": "kpi-rate", "type": "metric", "title": "线下工单及时率", "formula_id": formula_ids["线下工单及时率"], "x": 3, "y": 0, "w": 3, "h": 2},
+            {"id": "kpi-overdue", "type": "metric", "title": "线下工单超时数", "formula_id": formula_ids["线下工单超时数"], "x": 6, "y": 0, "w": 3, "h": 2},
+            {"id": "chart-city", "type": "bar", "title": "各地市及时率", "dimensions": ["地市"], "formula_ids": [formula_ids["工单总数"], formula_ids["线下工单及时率"], formula_ids["线下工单超时数"]], "x": 0, "y": 2, "w": 6, "h": 4},
+            {"id": "table-month", "type": "table", "title": "月度响应统计", "dimensions": [{"field": "建单时间", "granularity": "month"}], "formula_ids": list(formula_ids.values()), "x": 6, "y": 2, "w": 6, "h": 4},
+        ],
+    }
+    report_cursor = conn.execute(
+        """INSERT INTO reports(name,description,owner_department_id,created_by,status,
+           created_at,updated_at) VALUES(?,?,?,?, 'published',?,?)""",
+        ("线下工单响应表", "按月份、地市和区县分析工单响应及时情况", dept_ids["网络运营部"], admin_id, now, now),
+    )
+    report_id = report_cursor.lastrowid
+    version_cursor = conn.execute(
+        """INSERT INTO report_versions(report_id,version_number,status,config_json,
+           created_by,created_at,published_at) VALUES(?,1,'published',?,?,?,?)""",
+        (report_id, json.dumps(report_config, ensure_ascii=False), admin_id, now, now),
+    )
+    conn.execute(
+        "UPDATE reports SET current_published_version=? WHERE id=?",
+        (version_cursor.lastrowid, report_id),
+    )
+    for department_id in dept_ids.values():
+        conn.execute(
+            "INSERT INTO report_permissions(department_id,report_id) VALUES(?,?)",
+            (department_id, report_id),
+        )
+    conn.execute(
+        """INSERT INTO audit_logs(user_id,department_id,action,object_type,object_id,
+           result,ip_address,summary,created_at) VALUES(?,?, 'system.initialize','system','1',
+           'success','127.0.0.1','初始化演示数据',?)""",
+        (admin_id, dept_ids["数据管理部"], now),
+    )
+
+
+def audit(
+    conn: sqlite3.Connection,
+    *,
+    user: dict[str, Any] | None,
+    action: str,
+    object_type: str,
+    object_id: str | int | None,
+    result: str = "success",
+    ip_address: str | None = None,
+    summary: str = "",
+) -> None:
+    conn.execute(
+        """INSERT INTO audit_logs(user_id,department_id,action,object_type,object_id,
+           result,ip_address,summary,created_at) VALUES(?,?,?,?,?,?,?,?,?)""",
+        (
+            user.get("id") if user else None,
+            user.get("department_id") if user else None,
+            action,
+            object_type,
+            str(object_id) if object_id is not None else None,
+            result,
+            ip_address,
+            summary,
+            now_text(),
+        ),
+    )
