@@ -1,13 +1,14 @@
 from __future__ import annotations
 
 import json
+import shutil
 import sqlite3
 from contextlib import contextmanager
 from datetime import datetime, timedelta
 from typing import Any, Iterator
 from zoneinfo import ZoneInfo
 
-from .config import DB_PATH, TIMEZONE, ensure_directories
+from .config import BASE_DIR, DB_PATH, PAYROLL_TEMPLATE_DIR, TIMEZONE, ensure_directories
 from .security import hash_password
 
 
@@ -49,8 +50,9 @@ CREATE TABLE IF NOT EXISTS users (
   username TEXT NOT NULL UNIQUE,
   display_name TEXT NOT NULL,
   password_hash TEXT NOT NULL,
-  role TEXT NOT NULL CHECK(role IN ('admin','designer','viewer')),
+  role TEXT NOT NULL CHECK(role IN ('admin','designer','viewer','city_uploader')),
   department_id INTEGER NOT NULL REFERENCES departments(id),
+  city TEXT,
   status TEXT NOT NULL DEFAULT 'active',
   must_change_password INTEGER NOT NULL DEFAULT 0,
   created_at TEXT NOT NULL,
@@ -208,6 +210,68 @@ CREATE TABLE IF NOT EXISTS ai_configs (
   enabled INTEGER NOT NULL DEFAULT 1,
   updated_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS payroll_templates (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  version TEXT NOT NULL UNIQUE,
+  filename TEXT NOT NULL,
+  stored_path TEXT NOT NULL,
+  effective_date TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'active',
+  created_by INTEGER REFERENCES users(id),
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS payroll_submissions (
+  id TEXT PRIMARY KEY,
+  city TEXT NOT NULL,
+  month TEXT NOT NULL,
+  original_filename TEXT NOT NULL,
+  original_path TEXT,
+  status TEXT NOT NULL,
+  total_rows INTEGER NOT NULL DEFAULT 0,
+  error_rows INTEGER NOT NULL DEFAULT 0,
+  issue_count INTEGER NOT NULL DEFAULT 0,
+  template_id INTEGER REFERENCES payroll_templates(id),
+  template_version TEXT NOT NULL,
+  created_by INTEGER REFERENCES users(id),
+  created_at TEXT NOT NULL,
+  completed_at TEXT NOT NULL,
+  is_current INTEGER NOT NULL DEFAULT 0,
+  summary_json TEXT NOT NULL DEFAULT '{}'
+);
+CREATE INDEX IF NOT EXISTS idx_payroll_submissions_city_month
+  ON payroll_submissions(city,month,created_at DESC);
+CREATE TABLE IF NOT EXISTS payroll_records (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  submission_id TEXT NOT NULL REFERENCES payroll_submissions(id) ON DELETE CASCADE,
+  month TEXT NOT NULL,
+  city TEXT NOT NULL,
+  maintenance_system_id TEXT NOT NULL,
+  data_json TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  UNIQUE(submission_id,month,maintenance_system_id)
+);
+CREATE INDEX IF NOT EXISTS idx_payroll_records_city_month
+  ON payroll_records(city,month);
+CREATE TABLE IF NOT EXISTS payroll_permissions (
+  user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+  can_view INTEGER NOT NULL DEFAULT 1,
+  can_export INTEGER NOT NULL DEFAULT 0,
+  created_by INTEGER REFERENCES users(id),
+  updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS settlement_fees (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  city TEXT NOT NULL,
+  month TEXT NOT NULL,
+  amount_cents INTEGER NOT NULL CHECK(amount_cents>=0),
+  submitted_by INTEGER REFERENCES users(id),
+  submitted_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  UNIQUE(city,month)
+);
+CREATE INDEX IF NOT EXISTS idx_settlement_fees_month_city
+  ON settlement_fees(month,city);
 """
 
 
@@ -239,14 +303,77 @@ DEMO_FIELDS = [
 
 def init_database() -> None:
     ensure_directories()
+    _migrate_users_table()
     with connection() as conn:
         conn.executescript(SCHEMA)
+        conn.execute("PRAGMA optimize")
         _seed(conn)
+        _seed_payroll(conn)
         _migrate(conn)
+
+
+def _migrate_users_table() -> None:
+    """Expand the legacy user role check without losing existing accounts."""
+    conn = sqlite3.connect(DB_PATH, timeout=30)
+    try:
+        row = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='users'"
+        ).fetchone()
+        if not row:
+            return
+        columns = {item[1] for item in conn.execute("PRAGMA table_info(users)")}
+        if "city" in columns and "city_uploader" in (row[0] or ""):
+            return
+        conn.execute("PRAGMA foreign_keys=OFF")
+        conn.execute(
+            """CREATE TABLE users_new (
+              id INTEGER PRIMARY KEY AUTOINCREMENT,
+              username TEXT NOT NULL UNIQUE,
+              display_name TEXT NOT NULL,
+              password_hash TEXT NOT NULL,
+              role TEXT NOT NULL CHECK(role IN ('admin','designer','viewer','city_uploader')),
+              department_id INTEGER NOT NULL REFERENCES departments(id),
+              city TEXT,
+              status TEXT NOT NULL DEFAULT 'active',
+              must_change_password INTEGER NOT NULL DEFAULT 0,
+              created_at TEXT NOT NULL,
+              updated_at TEXT NOT NULL
+            )"""
+        )
+        city_expr = "city" if "city" in columns else "NULL"
+        conn.execute(
+            f"""INSERT INTO users_new(
+              id,username,display_name,password_hash,role,department_id,city,status,
+              must_change_password,created_at,updated_at)
+              SELECT id,username,display_name,password_hash,role,department_id,{city_expr},status,
+              must_change_password,created_at,updated_at FROM users"""
+        )
+        conn.execute("DROP TABLE users")
+        conn.execute("ALTER TABLE users_new RENAME TO users")
+        conn.commit()
+    finally:
+        conn.close()
 
 
 def _migrate(conn: sqlite3.Connection) -> None:
     """Apply small idempotent local-development migrations."""
+    city_map = {
+        "杭州市": ("南昌市", "东湖区"),
+        "宁波市": ("九江市", "浔阳区"),
+        "温州市": ("上饶市", "信州区"),
+        "嘉兴市": ("抚州市", "临川区"),
+        "绍兴市": ("宜春市", "袁州区"),
+        "金华市": ("吉安市", "吉州区"),
+    }
+    if conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='dataset_1'"
+    ).fetchone():
+        for old_city, (new_city, new_county) in city_map.items():
+            conn.execute(
+                'UPDATE dataset_1 SET c_2=?,c_3=? WHERE c_2=?',
+                (new_city, new_county, old_city),
+            )
+
     report = conn.execute(
         "SELECT current_published_version FROM reports WHERE name='线下工单响应表'"
     ).fetchone()
@@ -277,6 +404,50 @@ def _migrate(conn: sqlite3.Connection) -> None:
         )
 
 
+def _seed_payroll(conn: sqlite3.Connection) -> None:
+    now = now_text()
+    admin = conn.execute("SELECT id FROM users WHERE username='admin'").fetchone()
+    network = conn.execute(
+        "SELECT id FROM departments WHERE name='网络运营部'"
+    ).fetchone()
+    if admin and network and not conn.execute(
+        "SELECT 1 FROM users WHERE username='nanchang_payroll'"
+    ).fetchone():
+        conn.execute(
+            """INSERT INTO users(username,display_name,password_hash,role,department_id,city,
+               status,must_change_password,created_at,updated_at)
+               VALUES(?,?,?,?,?,?,'active',0,?,?)""",
+            (
+                "nanchang_payroll",
+                "南昌市填报员",
+                hash_password("Payroll@123"),
+                "city_uploader",
+                network["id"],
+                "南昌市",
+                now,
+                now,
+            ),
+        )
+    if admin and not conn.execute("SELECT 1 FROM payroll_templates LIMIT 1").fetchone():
+        source = BASE_DIR / "assets" / "薪酬收集表模板_V2.1.xlsx"
+        target = PAYROLL_TEMPLATE_DIR / "薪酬收集表模板_V2.1.xlsx"
+        if source.exists():
+            shutil.copy2(source, target)
+            conn.execute(
+                """INSERT INTO payroll_templates(version,filename,stored_path,effective_date,status,
+                   created_by,created_at,updated_at) VALUES(?,?,?,?, 'active',?,?,?)""",
+                (
+                    "V2.1",
+                    target.name,
+                    str(target),
+                    now[:10],
+                    admin["id"],
+                    now,
+                    now,
+                ),
+            )
+
+
 def _seed(conn: sqlite3.Connection) -> None:
     if conn.execute("SELECT COUNT(*) FROM departments").fetchone()[0]:
         return
@@ -290,15 +461,16 @@ def _seed(conn: sqlite3.Connection) -> None:
         row["name"]: row["id"] for row in conn.execute("SELECT id,name FROM departments")
     }
     users = [
-        ("admin", "系统管理员", "admin", "数据管理部", "Admin@123"),
-        ("designer", "报表设计员", "designer", "网络运营部", "Designer@123"),
-        ("viewer", "运营查看员", "viewer", "客户服务部", "Viewer@123"),
+        ("admin", "系统管理员", "admin", "数据管理部", "Admin@123", None),
+        ("designer", "报表设计员", "designer", "网络运营部", "Designer@123", None),
+        ("viewer", "运营查看员", "viewer", "客户服务部", "Viewer@123", None),
+        ("nanchang_payroll", "南昌市填报员", "city_uploader", "网络运营部", "Payroll@123", "南昌市"),
     ]
-    for username, display_name, role, dept, password in users:
+    for username, display_name, role, dept, password, city in users:
         conn.execute(
             """INSERT INTO users(username,display_name,password_hash,role,department_id,status,
-               must_change_password,created_at,updated_at) VALUES(?,?,?,?,?,'active',0,?,?)""",
-            (username, display_name, hash_password(password), role, dept_ids[dept], now, now),
+               city,must_change_password,created_at,updated_at) VALUES(?,?,?,?,?,'active',?,0,?,?)""",
+            (username, display_name, hash_password(password), role, dept_ids[dept], city, now, now),
         )
     admin_id = conn.execute("SELECT id FROM users WHERE username='admin'").fetchone()[0]
     physical = "dataset_1"
@@ -320,7 +492,7 @@ def _seed(conn: sqlite3.Connection) -> None:
     columns = ",".join(f'"c_{i + 1}" TEXT' for i in range(len(DEMO_FIELDS)))
     conn.execute(f'CREATE TABLE IF NOT EXISTS "{physical}" (_row_id INTEGER PRIMARY KEY AUTOINCREMENT,{columns})')
     base = datetime.now(ZoneInfo(TIMEZONE)).replace(minute=0, second=0, microsecond=0)
-    cities = [("杭州市", "西湖区"), ("杭州市", "余杭区"), ("宁波市", "鄞州区"), ("温州市", "鹿城区")]
+    cities = [("南昌市", "东湖区"), ("南昌市", "西湖区"), ("九江市", "浔阳区"), ("上饶市", "信州区")]
     demo_rows: list[list[Any]] = []
     for index in range(12):
         city, county = cities[index % len(cities)]

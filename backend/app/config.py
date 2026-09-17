@@ -8,6 +8,10 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 DATA_DIR = Path(os.getenv("DATA_DIR", BASE_DIR / "data")).resolve()
 UPLOAD_DIR = DATA_DIR / "uploads"
 EXPORT_DIR = DATA_DIR / "exports"
+PAYROLL_DIR = DATA_DIR / "payroll"
+PAYROLL_TEMPLATE_DIR = PAYROLL_DIR / "templates"
+PAYROLL_CURRENT_DIR = PAYROLL_DIR / "current"
+PAYROLL_TEMP_DIR = PAYROLL_DIR / "temporary-results"
 DB_PATH = DATA_DIR / "platform.db"
 APP_SECRET = os.getenv(
     "APP_SECRET", "local-development-secret-change-before-production-2026"
@@ -25,6 +29,13 @@ TIMEZONE = "Asia/Shanghai"
 
 
 def ensure_directories() -> None:
-    for directory in (DATA_DIR, UPLOAD_DIR, EXPORT_DIR):
+    for directory in (
+        DATA_DIR,
+        UPLOAD_DIR,
+        EXPORT_DIR,
+        PAYROLL_DIR,
+        PAYROLL_TEMPLATE_DIR,
+        PAYROLL_CURRENT_DIR,
+        PAYROLL_TEMP_DIR,
+    ):
         directory.mkdir(parents=True, exist_ok=True)
-

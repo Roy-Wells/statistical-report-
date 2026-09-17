@@ -17,6 +17,8 @@ from .formula_engine import FormulaError, compile_sql, quote_identifier
 def ensure_report_access(conn, report: Any, user: dict[str, Any], require_design: bool = False) -> None:
     if user["role"] == "admin":
         return
+    if user["role"] == "city_uploader":
+        raise HTTPException(403, "地市填报员不能访问通用统计报表")
     if require_design:
         if user["role"] != "designer" or report["created_by"] != user["id"]:
             raise HTTPException(403, "无权编辑该报表")
@@ -27,6 +29,8 @@ def ensure_report_access(conn, report: Any, user: dict[str, Any], require_design
 
 
 def list_reports(user: dict[str, Any], status: str | None = None) -> list[dict[str, Any]]:
+    if user["role"] == "city_uploader":
+        return []
     with connection() as conn:
         clauses = ["r.deleted_at IS NULL"]
         params: list[Any] = []
@@ -218,6 +222,21 @@ def query_report(report_id: int, user: dict[str, Any], filters: dict[str, Any] |
 
 def dashboard_summary(user: dict[str, Any]) -> dict[str, Any]:
     with connection() as conn:
+        if user["role"] == "city_uploader":
+            current_count = conn.execute(
+                "SELECT COUNT(*) FROM payroll_submissions WHERE city=? AND is_current=1",
+                (user.get("city"),),
+            ).fetchone()[0]
+            return {
+                "table_count": current_count,
+                "report_count": 0,
+                "row_count": conn.execute(
+                    "SELECT COUNT(*) FROM payroll_records WHERE city=?",
+                    (user.get("city"),),
+                ).fetchone()[0],
+                "imports": [],
+                "recent_reports": [],
+            }
         if user["role"] == "admin":
             table_count = conn.execute("SELECT COUNT(*) FROM data_tables WHERE deleted_at IS NULL").fetchone()[0]
             report_count = conn.execute("SELECT COUNT(*) FROM reports WHERE status='published' AND deleted_at IS NULL").fetchone()[0]

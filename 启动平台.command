@@ -41,7 +41,7 @@ echo ""
 echo "管理员：admin / Admin@123"
 echo "报表设计者：designer / Designer@123"
 echo "普通查看者：viewer / Viewer@123"
+echo "南昌市填报员：nanchang_payroll / Payroll@123"
 echo ""
 
 (cd ui-prototype && npm run dev)
-

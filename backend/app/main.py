@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any
 
 import httpx
-from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, UploadFile
+from fastapi import BackgroundTasks, Depends, FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
@@ -25,6 +25,20 @@ from .dataset_service import (
 )
 from .db import audit, connection, init_database, now_text
 from .formula_engine import FUNCTIONS, DISPLAY_FORMATS, validate_formula
+from .payroll_service import (
+    JIANGXI_CITIES,
+    active_template_path,
+    audit_upload,
+    get_result_file,
+    get_submission_file,
+    list_records as list_payroll_records,
+    list_submissions as list_payroll_submissions,
+    delete_submissions as delete_payroll_submissions,
+    payroll_context,
+    reaudit_submission,
+    require_payroll_access,
+    save_template,
+)
 from .report_service import (
     dashboard_summary,
     export_report,
@@ -41,6 +55,15 @@ from .security import (
     encrypt_secret,
     hash_password,
     verify_password,
+)
+from .settlement_service import (
+    delete_settlement_entries,
+    export_settlement_report,
+    get_settlement_fee,
+    list_settlement_entries,
+    save_settlement_fee,
+    settlement_context,
+    settlement_report,
 )
 
 
@@ -67,6 +90,11 @@ def startup() -> None:
 class LoginPayload(BaseModel):
     username: str
     password: str
+
+
+class PasswordChangePayload(BaseModel):
+    current_password: str
+    new_password: str = Field(min_length=8)
 
 
 class FormulaPayload(BaseModel):
@@ -103,6 +131,37 @@ class UserPayload(BaseModel):
     password: str = Field(min_length=8)
     role: str
     department_id: int
+    city: str | None = None
+
+
+class UserUpdatePayload(BaseModel):
+    username: str
+    display_name: str
+    role: str
+    department_id: int
+    city: str | None = None
+    status: str = "active"
+    password: str | None = Field(default=None, min_length=8)
+
+
+class PayrollPermissionPayload(BaseModel):
+    user_id: int
+    enabled: bool = True
+    can_export: bool = False
+
+
+class SettlementFeePayload(BaseModel):
+    month: str
+    city: str | None = None
+    amount: str | float
+
+
+class IdListPayload(BaseModel):
+    ids: list[int]
+
+
+class StringIdListPayload(BaseModel):
+    ids: list[str]
 
 
 class TablePermissionPayload(BaseModel):
@@ -143,6 +202,9 @@ def public_user(row: Any) -> dict[str, Any]:
         "role": row["role"],
         "department_id": row["department_id"],
         "department_name": row["department_name"] if "department_name" in row.keys() else None,
+        "city": row["city"] if "city" in row.keys() else None,
+        "payroll_access": bool(row["payroll_access"]) if "payroll_access" in row.keys() else row["role"] in {"admin", "city_uploader"},
+        "payroll_export": bool(row["payroll_export"]) if "payroll_export" in row.keys() else row["role"] in {"admin", "city_uploader"},
         "status": row["status"],
         "must_change_password": bool(row["must_change_password"]),
     }
@@ -155,7 +217,10 @@ def current_user(credentials: HTTPAuthorizationCredentials | None = Depends(secu
     if not user_id:
         raise HTTPException(401, "登录已失效，请重新登录")
     with connection() as conn:
-        row = conn.execute("SELECT u.*,d.name department_name FROM users u JOIN departments d ON d.id=u.department_id WHERE u.id=?", (user_id,)).fetchone()
+        row = conn.execute("""SELECT u.*,d.name department_name,
+          EXISTS(SELECT 1 FROM payroll_permissions pp WHERE pp.user_id=u.id AND pp.can_view=1) payroll_access,
+          EXISTS(SELECT 1 FROM payroll_permissions pp WHERE pp.user_id=u.id AND pp.can_view=1 AND pp.can_export=1) payroll_export
+          FROM users u JOIN departments d ON d.id=u.department_id WHERE u.id=?""", (user_id,)).fetchone()
         if not row or row["status"] != "active":
             raise HTTPException(401, "账号不存在或已停用")
         return public_user(row)
@@ -182,7 +247,10 @@ def health() -> dict[str, str]:
 @app.post("/api/auth/login")
 def login(payload: LoginPayload, request: Request) -> dict[str, Any]:
     with connection() as conn:
-        row = conn.execute("SELECT u.*,d.name department_name FROM users u JOIN departments d ON d.id=u.department_id WHERE u.username=?", (payload.username.strip(),)).fetchone()
+        row = conn.execute("""SELECT u.*,d.name department_name,
+          EXISTS(SELECT 1 FROM payroll_permissions pp WHERE pp.user_id=u.id AND pp.can_view=1) payroll_access,
+          EXISTS(SELECT 1 FROM payroll_permissions pp WHERE pp.user_id=u.id AND pp.can_view=1 AND pp.can_export=1) payroll_export
+          FROM users u JOIN departments d ON d.id=u.department_id WHERE u.username=?""", (payload.username.strip(),)).fetchone()
         success = bool(row and row["status"] == "active" and verify_password(payload.password, row["password_hash"]))
         audit(conn, user=public_user(row) if row else None, action="auth.login", object_type="user", object_id=row["id"] if row else payload.username, result="success" if success else "failure", ip_address=client_ip(request), summary="账号登录")
         if not success:
@@ -200,6 +268,37 @@ def me(user: dict[str, Any] = Depends(current_user)) -> dict[str, Any]:
 def logout(request: Request, user: dict[str, Any] = Depends(current_user)) -> dict[str, bool]:
     with connection() as conn:
         audit(conn, user=user, action="auth.logout", object_type="user", object_id=user["id"], ip_address=client_ip(request), summary="退出登录")
+    return {"success": True}
+
+
+@app.post("/api/auth/change-password")
+def change_password(
+    payload: PasswordChangePayload,
+    request: Request,
+    user: dict[str, Any] = Depends(current_user),
+) -> dict[str, bool]:
+    with connection() as conn:
+        row = conn.execute(
+            "SELECT password_hash FROM users WHERE id=? AND status='active'",
+            (user["id"],),
+        ).fetchone()
+        if not row or not verify_password(payload.current_password, row["password_hash"]):
+            raise HTTPException(422, "当前密码不正确")
+        if verify_password(payload.new_password, row["password_hash"]):
+            raise HTTPException(422, "新密码不能与当前密码相同")
+        conn.execute(
+            "UPDATE users SET password_hash=?,must_change_password=0,updated_at=? WHERE id=?",
+            (hash_password(payload.new_password), now_text(), user["id"]),
+        )
+        audit(
+            conn,
+            user=user,
+            action="auth.change_password",
+            object_type="user",
+            object_id=user["id"],
+            ip_address=client_ip(request),
+            summary="用户在个人中心重置登录密码",
+        )
     return {"success": True}
 
 
@@ -413,6 +512,180 @@ def report_export(report_id: int, filters: str = "{}", user: dict[str, Any] = De
     return FileResponse(path, filename=path.name, media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
 
 
+@app.get("/api/payroll/context")
+def payroll_page_context(
+    city: str | None = None,
+    user: dict[str, Any] = Depends(current_user),
+) -> dict[str, Any]:
+    return payroll_context(user, city)
+
+
+@app.get("/api/payroll/template/download")
+def payroll_template_download(
+    user: dict[str, Any] = Depends(current_user),
+) -> FileResponse:
+    require_payroll_access(user)
+    path, filename = active_template_path()
+    return FileResponse(
+        path,
+        filename=filename,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    )
+
+
+@app.post("/api/payroll/audit")
+async def payroll_audit(
+    month: str = Form(...),
+    city: str | None = Form(None),
+    file: UploadFile = File(...),
+    user: dict[str, Any] = Depends(current_user),
+) -> dict[str, Any]:
+    return await audit_upload(file, month, city, user)
+
+
+@app.get("/api/payroll/submissions")
+def payroll_submissions(
+    city: str | None = None,
+    year: str | None = None,
+    month: str | None = None,
+    status: str | None = None,
+    start_month: str | None = None,
+    end_month: str | None = None,
+    user: dict[str, Any] = Depends(current_user),
+) -> list[dict[str, Any]]:
+    return list_payroll_submissions(
+        user, city, year, month, status, start_month, end_month
+    )
+
+
+@app.get("/api/payroll/submissions/{submission_id}/download")
+def payroll_submission_download(
+    submission_id: str,
+    user: dict[str, Any] = Depends(current_user),
+) -> FileResponse:
+    path = get_submission_file(user, submission_id)
+    return FileResponse(
+        path,
+        filename=path.name,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    )
+
+
+@app.delete("/api/admin/payroll/submissions")
+def payroll_submissions_delete(
+    payload: StringIdListPayload,
+    user: dict[str, Any] = Depends(require_roles("admin")),
+) -> dict[str, Any]:
+    return delete_payroll_submissions(payload.ids, user)
+
+
+@app.get("/api/payroll/results/{token}/download")
+def payroll_result_download(
+    token: str,
+    background_tasks: BackgroundTasks,
+    user: dict[str, Any] = Depends(current_user),
+) -> FileResponse:
+    path = get_result_file(user, token)
+    background_tasks.add_task(path.unlink, missing_ok=True)
+    return FileResponse(
+        path,
+        filename=f"薪酬稽核结果_{token[:8]}.xlsx",
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        background=background_tasks,
+    )
+
+
+@app.get("/api/payroll/records")
+def payroll_records(
+    city: str | None = None,
+    month: str | None = None,
+    page: int = 1,
+    page_size: int = 20,
+    user: dict[str, Any] = Depends(current_user),
+) -> dict[str, Any]:
+    return list_payroll_records(user, city, month, page, page_size)
+
+
+@app.get("/api/settlement-fees/context")
+def settlement_fee_context(
+    user: dict[str, Any] = Depends(current_user),
+) -> dict[str, Any]:
+    return settlement_context(user)
+
+
+@app.get("/api/settlement-fees/current")
+def settlement_fee_current(
+    month: str,
+    city: str | None = None,
+    user: dict[str, Any] = Depends(current_user),
+) -> dict[str, Any] | None:
+    return get_settlement_fee(month=month, city=city, user=user)
+
+
+@app.put("/api/settlement-fees")
+def update_settlement_fee(
+    payload: SettlementFeePayload,
+    request: Request,
+    user: dict[str, Any] = Depends(current_user),
+) -> dict[str, Any]:
+    result = save_settlement_fee(
+        month=payload.month,
+        city=payload.city,
+        amount=payload.amount,
+        user=user,
+    )
+    result["message"] = "提交成功"
+    return result
+
+
+@app.get("/api/settlement-fees/report")
+def settlement_fee_report(
+    year: str | None = None,
+    user: dict[str, Any] = Depends(current_user),
+) -> dict[str, Any]:
+    return settlement_report(year, user)
+
+
+@app.get("/api/settlement-fees/report/export")
+def settlement_fee_report_export(
+    background_tasks: BackgroundTasks,
+    year: str | None = None,
+    user: dict[str, Any] = Depends(require_roles("admin")),
+) -> FileResponse:
+    path = export_settlement_report(year, user)
+    background_tasks.add_task(path.unlink, missing_ok=True)
+    return FileResponse(
+        path,
+        filename=path.name,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        background=background_tasks,
+    )
+
+
+@app.get("/api/admin/settlement-fees")
+def settlement_fee_entries(
+    year: str | None = None,
+    user: dict[str, Any] = Depends(require_roles("admin")),
+) -> list[dict[str, Any]]:
+    return list_settlement_entries(year, user)
+
+
+@app.delete("/api/admin/settlement-fees")
+def settlement_fee_entries_delete(
+    payload: IdListPayload,
+    user: dict[str, Any] = Depends(require_roles("admin")),
+) -> dict[str, Any]:
+    return delete_settlement_entries(payload.ids, user)
+
+
+@app.post("/api/admin/payroll/submissions/{submission_id}/reaudit")
+async def payroll_reaudit(
+    submission_id: str,
+    user: dict[str, Any] = Depends(require_roles("admin")),
+) -> dict[str, Any]:
+    return await reaudit_submission(submission_id, user)
+
+
 @app.get("/api/admin/departments")
 def departments(user: dict[str, Any] = Depends(require_roles("admin"))) -> list[dict[str, Any]]:
     with connection() as conn:
@@ -434,23 +707,204 @@ def create_department(payload: DepartmentPayload, request: Request, user: dict[s
 @app.get("/api/admin/users")
 def users(user: dict[str, Any] = Depends(require_roles("admin"))) -> list[dict[str, Any]]:
     with connection() as conn:
-        rows = conn.execute("SELECT u.id,u.username,u.display_name,u.role,u.department_id,u.status,u.must_change_password,u.created_at,d.name department_name FROM users u JOIN departments d ON d.id=u.department_id ORDER BY u.id").fetchall()
+        rows = conn.execute("""SELECT u.id,u.username,u.display_name,u.role,u.department_id,u.city,
+          u.status,u.must_change_password,u.created_at,d.name department_name,
+          COALESCE(pp.can_view,0) payroll_access,COALESCE(pp.can_export,0) payroll_export
+          FROM users u JOIN departments d ON d.id=u.department_id
+          LEFT JOIN payroll_permissions pp ON pp.user_id=u.id
+          WHERE u.status!='deleted' ORDER BY u.id""").fetchall()
         return [dict(row) for row in rows]
 
 
 @app.post("/api/admin/users")
 def create_user(payload: UserPayload, request: Request, user: dict[str, Any] = Depends(require_roles("admin"))) -> dict[str, Any]:
-    if payload.role not in {"admin", "designer", "viewer"}:
-        raise HTTPException(422, "角色只能是管理员、报表设计者或普通查看者")
+    if payload.role not in {"admin", "designer", "viewer", "city_uploader"}:
+        raise HTTPException(422, "角色只能是管理员、报表设计者、普通查看者或地市填报员")
+    city = payload.city if payload.role == "city_uploader" else None
+    if payload.role == "city_uploader" and city not in JIANGXI_CITIES:
+        raise HTTPException(422, "地市填报员必须绑定江西省地市")
     with connection() as conn:
         if not conn.execute("SELECT 1 FROM departments WHERE id=? AND status='active'", (payload.department_id,)).fetchone():
             raise HTTPException(422, "所属部门不存在或已停用")
         try:
-            cursor = conn.execute("INSERT INTO users(username,display_name,password_hash,role,department_id,status,must_change_password,created_at,updated_at) VALUES(?,?,?,?,?,'active',1,?,?)", (payload.username.strip(), payload.display_name.strip(), hash_password(payload.password), payload.role, payload.department_id, now_text(), now_text()))
+            cursor = conn.execute("INSERT INTO users(username,display_name,password_hash,role,department_id,city,status,must_change_password,created_at,updated_at) VALUES(?,?,?,?,?,?,'active',1,?,?)", (payload.username.strip(), payload.display_name.strip(), hash_password(payload.password), payload.role, payload.department_id, city, now_text(), now_text()))
         except Exception as exc:
             raise HTTPException(409, "登录账号已经存在") from exc
         audit(conn, user=user, action="user.create", object_type="user", object_id=cursor.lastrowid, ip_address=client_ip(request), summary=f"创建用户 {payload.username}")
-        return {"id": cursor.lastrowid, "username": payload.username, "status": "active"}
+        return {"id": cursor.lastrowid, "username": payload.username, "status": "active", "city": city}
+
+
+@app.put("/api/admin/users/{user_id}")
+def update_user(
+    user_id: int,
+    payload: UserUpdatePayload,
+    request: Request,
+    user: dict[str, Any] = Depends(require_roles("admin")),
+) -> dict[str, Any]:
+    if payload.role not in {"admin", "designer", "viewer", "city_uploader"}:
+        raise HTTPException(422, "角色类型不正确")
+    if payload.status not in {"active", "disabled"}:
+        raise HTTPException(422, "账号状态只能是启用或停用")
+    username = payload.username.strip()
+    display_name = payload.display_name.strip()
+    if not username or not display_name:
+        raise HTTPException(422, "登录账号和姓名不能为空")
+    city = payload.city if payload.role == "city_uploader" else None
+    if payload.role == "city_uploader" and city not in JIANGXI_CITIES:
+        raise HTTPException(422, "地市填报员必须绑定江西省地市")
+    with connection() as conn:
+        target = conn.execute("SELECT * FROM users WHERE id=? AND status!='deleted'", (user_id,)).fetchone()
+        if not target:
+            raise HTTPException(404, "用户不存在")
+        if user_id == user["id"] and payload.status != "active":
+            raise HTTPException(409, "不能停用当前登录账号")
+        if target["role"] == "admin" and (payload.role != "admin" or payload.status != "active"):
+            admin_count = conn.execute(
+                "SELECT COUNT(*) total FROM users WHERE role='admin' AND status='active'"
+            ).fetchone()["total"]
+            if admin_count <= 1:
+                raise HTTPException(409, "系统必须至少保留一个启用的管理员账号")
+        if not conn.execute(
+            "SELECT 1 FROM departments WHERE id=? AND status='active'",
+            (payload.department_id,),
+        ).fetchone():
+            raise HTTPException(422, "所属部门不存在或已停用")
+        duplicate = conn.execute(
+            "SELECT 1 FROM users WHERE username=? AND id!=? AND status!='deleted'",
+            (username, user_id),
+        ).fetchone()
+        if duplicate:
+            raise HTTPException(409, "登录账号已经存在")
+        password_hash = hash_password(payload.password) if payload.password else target["password_hash"]
+        conn.execute(
+            """UPDATE users SET username=?,display_name=?,password_hash=?,role=?,
+               department_id=?,city=?,status=?,must_change_password=?,updated_at=? WHERE id=?""",
+            (
+                username,
+                display_name,
+                password_hash,
+                payload.role,
+                payload.department_id,
+                city,
+                payload.status,
+                1 if payload.password else target["must_change_password"],
+                now_text(),
+                user_id,
+            ),
+        )
+        audit(
+            conn,
+            user=user,
+            action="user.update",
+            object_type="user",
+            object_id=user_id,
+            ip_address=client_ip(request),
+            summary=f"更新账号 {username}：角色={payload.role}，状态={payload.status}，地市={city or '无'}",
+        )
+        return {"id": user_id, "username": username, "city": city, "role": payload.role, "status": payload.status}
+
+
+@app.delete("/api/admin/users/{user_id}")
+def delete_user(
+    user_id: int,
+    request: Request,
+    user: dict[str, Any] = Depends(require_roles("admin")),
+) -> dict[str, Any]:
+    if user_id == user["id"]:
+        raise HTTPException(409, "不能删除当前登录账号")
+    with connection() as conn:
+        target = conn.execute(
+            "SELECT id,username,display_name,role,status FROM users WHERE id=? AND status!='deleted'",
+            (user_id,),
+        ).fetchone()
+        if not target:
+            raise HTTPException(404, "用户不存在或已经删除")
+        if target["role"] == "admin" and target["status"] == "active":
+            admin_count = conn.execute(
+                "SELECT COUNT(*) total FROM users WHERE role='admin' AND status='active'"
+            ).fetchone()["total"]
+            if admin_count <= 1:
+                raise HTTPException(409, "系统必须至少保留一个启用的管理员账号")
+        deleted_username = f"__deleted_{user_id}_{target['username']}"
+        conn.execute("DELETE FROM payroll_permissions WHERE user_id=?", (user_id,))
+        conn.execute("DELETE FROM ai_configs WHERE user_id=?", (user_id,))
+        conn.execute(
+            """UPDATE users SET username=?,status='deleted',city=NULL,updated_at=? WHERE id=?""",
+            (deleted_username, now_text(), user_id),
+        )
+        audit(
+            conn,
+            user=user,
+            action="user.delete",
+            object_type="user",
+            object_id=user_id,
+            ip_address=client_ip(request),
+            summary=f"删除账号 {target['username']}（{target['display_name']}）",
+        )
+        return {"success": True, "id": user_id}
+
+
+@app.put("/api/admin/permissions/payroll")
+def set_payroll_permission(
+    payload: PayrollPermissionPayload,
+    request: Request,
+    user: dict[str, Any] = Depends(require_roles("admin")),
+) -> dict[str, bool]:
+    with connection() as conn:
+        target = conn.execute("SELECT role FROM users WHERE id=?", (payload.user_id,)).fetchone()
+        if not target:
+            raise HTTPException(404, "用户不存在")
+        if target["role"] in {"admin", "city_uploader"}:
+            raise HTTPException(409, "管理员和地市填报员已按角色自动获得权限")
+        if payload.enabled:
+            conn.execute(
+                """INSERT INTO payroll_permissions(user_id,can_view,can_export,created_by,updated_at)
+                   VALUES(?,1,?,?,?) ON CONFLICT(user_id) DO UPDATE SET
+                   can_view=1,can_export=excluded.can_export,created_by=excluded.created_by,
+                   updated_at=excluded.updated_at""",
+                (payload.user_id, int(payload.can_export), user["id"], now_text()),
+            )
+        else:
+            conn.execute("DELETE FROM payroll_permissions WHERE user_id=?", (payload.user_id,))
+        audit(
+            conn,
+            user=user,
+            action="permission.payroll",
+            object_type="user",
+            object_id=payload.user_id,
+            ip_address=client_ip(request),
+            summary=f"薪酬明细权限：{'授权' if payload.enabled else '撤销'}",
+        )
+        return {"success": True}
+
+
+@app.post("/api/admin/payroll/templates")
+async def create_payroll_template(
+    version: str = Form(...),
+    effective_date: str = Form(...),
+    file: UploadFile = File(...),
+    user: dict[str, Any] = Depends(require_roles("admin")),
+) -> dict[str, Any]:
+    content = await file.read(20 * 1024 * 1024 + 1)
+    if len(content) > 20 * 1024 * 1024:
+        raise HTTPException(413, "模板文件不能超过20MB")
+    return save_template(file, content, version, effective_date, user)
+
+
+@app.get("/api/admin/payroll/templates")
+def payroll_templates(
+    user: dict[str, Any] = Depends(require_roles("admin")),
+) -> list[dict[str, Any]]:
+    with connection() as conn:
+        return [
+            dict(row)
+            for row in conn.execute(
+                """SELECT t.id,t.version,t.filename,t.effective_date,t.status,t.created_at,
+                   u.display_name creator_name FROM payroll_templates t
+                   LEFT JOIN users u ON u.id=t.created_by
+                   ORDER BY t.effective_date DESC,t.id DESC"""
+            )
+        ]
 
 
 @app.patch("/api/admin/users/{user_id}/status")
@@ -492,7 +946,15 @@ def permissions(user: dict[str, Any] = Depends(require_roles("admin"))) -> dict[
     with connection() as conn:
         table_rows = conn.execute("SELECT p.department_id,p.table_id,d.name department_name,t.name table_name,r.city_field,r.cities_json,r.county_field,r.counties_json FROM table_permissions p JOIN departments d ON d.id=p.department_id JOIN data_tables t ON t.id=p.table_id LEFT JOIN row_permissions r ON r.department_id=p.department_id AND r.table_id=p.table_id ORDER BY d.id,t.id").fetchall()
         report_rows = conn.execute("SELECT p.department_id,p.report_id,d.name department_name,r.name report_name FROM report_permissions p JOIN departments d ON d.id=p.department_id JOIN reports r ON r.id=p.report_id ORDER BY d.id,r.id").fetchall()
-        return {"table_permissions": [{**dict(row), "cities": json.loads(row["cities_json"] or "[]"), "counties": json.loads(row["counties_json"] or "[]")} for row in table_rows], "report_permissions": [dict(row) for row in report_rows]}
+        payroll_rows = conn.execute("""SELECT p.user_id,p.can_view,p.can_export,u.username,
+          u.display_name,d.name department_name FROM payroll_permissions p
+          JOIN users u ON u.id=p.user_id JOIN departments d ON d.id=u.department_id
+          ORDER BY u.display_name""").fetchall()
+        return {
+            "table_permissions": [{**dict(row), "cities": json.loads(row["cities_json"] or "[]"), "counties": json.loads(row["counties_json"] or "[]")} for row in table_rows],
+            "report_permissions": [dict(row) for row in report_rows],
+            "payroll_permissions": [dict(row) for row in payroll_rows],
+        }
 
 
 @app.get("/api/admin/audit-logs")

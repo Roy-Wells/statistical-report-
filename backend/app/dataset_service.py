@@ -371,6 +371,8 @@ def find_missing_dependencies(conn: sqlite3.Connection, table_id: int, new_field
 def accessible_table_clause(user: dict[str, Any]) -> tuple[str, list[Any]]:
     if user["role"] == "admin":
         return "1=1", []
+    if user["role"] == "city_uploader":
+        return "0=1", []
     return "EXISTS(SELECT 1 FROM table_permissions p WHERE p.table_id=t.id AND p.department_id=?)", [user["department_id"]]
 
 
@@ -394,6 +396,8 @@ def get_table_detail(table_id: int, user: dict[str, Any]) -> dict[str, Any]:
 def ensure_table_access(conn: sqlite3.Connection, table_id: int, user: dict[str, Any]) -> None:
     if user["role"] == "admin":
         return
+    if user["role"] == "city_uploader":
+        raise HTTPException(403, "地市填报员只能访问本地市的装维薪酬模块")
     allowed = conn.execute("SELECT 1 FROM table_permissions WHERE table_id=? AND department_id=?", (table_id, user["department_id"])).fetchone()
     if not allowed:
         raise HTTPException(403, "无权访问该数据表")
