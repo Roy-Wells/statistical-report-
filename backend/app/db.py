@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import os
+import secrets
 import shutil
 import sqlite3
 from contextlib import contextmanager
@@ -404,30 +406,26 @@ def _migrate(conn: sqlite3.Connection) -> None:
         )
 
 
+def _random_password() -> str:
+    """生成随机初始密码。
+
+    安全要求：源码中不得出现任何硬编码默认口令（避免已知默认凭证风险），
+    初始密码改为运行时随机生成，并强制首次登录修改。
+
+    自动化测试/本地开发可通过环境变量 SEED_INITIAL_PASSWORD 指定固定初始密码，
+    注意：生产环境不要设置该变量，否则会退回可预测的初始密码。
+    """
+    override = os.environ.get("SEED_INITIAL_PASSWORD")
+    if override:
+        return override
+    return "Rp" + secrets.token_urlsafe(14)
+
+
 def _seed_payroll(conn: sqlite3.Connection) -> None:
     now = now_text()
     admin = conn.execute("SELECT id FROM users WHERE username='admin'").fetchone()
-    network = conn.execute(
-        "SELECT id FROM departments WHERE name='网络运营部'"
-    ).fetchone()
-    if admin and network and not conn.execute(
-        "SELECT 1 FROM users WHERE username='nanchang_payroll'"
-    ).fetchone():
-        conn.execute(
-            """INSERT INTO users(username,display_name,password_hash,role,department_id,city,
-               status,must_change_password,created_at,updated_at)
-               VALUES(?,?,?,?,?,?,'active',0,?,?)""",
-            (
-                "nanchang_payroll",
-                "南昌市填报员",
-                hash_password("Payroll@123"),
-                "city_uploader",
-                network["id"],
-                "南昌市",
-                now,
-                now,
-            ),
-        )
+    # 注意：不再自动创建 nanchang_payroll 等填报账号（安全整改：避免默认/弱口令账号被反复重建），
+    # 各地市填报账号统一由管理员在「用户管理」中创建。
     if admin and not conn.execute("SELECT 1 FROM payroll_templates LIMIT 1").fetchone():
         source = BASE_DIR / "assets" / "薪酬收集表模板_V2.1.xlsx"
         target = PAYROLL_TEMPLATE_DIR / "薪酬收集表模板_V2.1.xlsx"
@@ -461,17 +459,18 @@ def _seed(conn: sqlite3.Connection) -> None:
         row["name"]: row["id"] for row in conn.execute("SELECT id,name FROM departments")
     }
     users = [
-        ("admin", "系统管理员", "admin", "数据管理部", "Admin@123", None),
-        ("designer", "报表设计员", "designer", "网络运营部", "Designer@123", None),
-        ("viewer", "运营查看员", "viewer", "客户服务部", "Viewer@123", None),
-        ("nanchang_payroll", "南昌市填报员", "city_uploader", "网络运营部", "Payroll@123", "南昌市"),
+        ("admin", "系统管理员", "admin", "数据管理部", None),
+        ("designer", "报表设计员", "designer", "网络运营部", None),
+        ("viewer", "运营查看员", "viewer", "客户服务部", None),
     ]
-    for username, display_name, role, dept, password, city in users:
+    for username, display_name, role, dept, city in users:
+        password = _random_password()
         conn.execute(
             """INSERT INTO users(username,display_name,password_hash,role,department_id,status,
-               city,must_change_password,created_at,updated_at) VALUES(?,?,?,?,?,'active',?,0,?,?)""",
+               city,must_change_password,created_at,updated_at) VALUES(?,?,?,?,?,'active',?,1,?,?)""",
             (username, display_name, hash_password(password), role, dept_ids[dept], city, now, now),
         )
+        print(f"[init] 已创建初始账号 {username}，初始密码：{password}（首次登录必须修改）")
     admin_id = conn.execute("SELECT id FROM users WHERE username='admin'").fetchone()[0]
     physical = "dataset_1"
     conn.execute(

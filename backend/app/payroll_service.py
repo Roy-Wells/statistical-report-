@@ -5,6 +5,7 @@ import json
 import re
 import shutil
 import uuid
+import zipfile
 from calendar import monthrange
 from datetime import date, datetime, timedelta
 from decimal import Decimal, InvalidOperation
@@ -15,7 +16,7 @@ from zoneinfo import ZoneInfo
 import xlrd
 from fastapi import HTTPException, UploadFile
 from openpyxl import Workbook, load_workbook
-from openpyxl.styles import Font, PatternFill
+from openpyxl.styles import Alignment, Font, PatternFill
 
 from .config import (
     MAX_UPLOAD_BYTES,
@@ -287,22 +288,23 @@ def _validate_rows(
         if _blank(row[3]):
             add(offset, 3, "姓名不能为空", row[3])
 
+        category = _text(row[6])
         system_id = _text(row[4])
-        if not system_id:
-            add(offset, 4, "代维系统ID不能为空", row[4])
-        elif system_id in seen_ids:
-            previous = seen_ids[system_id]
-            add(offset, 4, f"同一月份代维系统ID重复（首次出现在第{previous}行）", row[4])
-            previous_row = rows_by_number[previous]
-            add(previous, 4, f"同一月份代维系统ID重复（再次出现在第{offset}行）", previous_row[4])
-        else:
-            seen_ids[system_id] = offset
+        if category == "家客装维人员":
+            if not system_id:
+                add(offset, 4, "家客装维人员的代维系统ID不能为空", row[4])
+            elif system_id in seen_ids:
+                previous = seen_ids[system_id]
+                add(offset, 4, f"同一月份代维系统ID重复（首次出现在第{previous}行）", row[4])
+                previous_row = rows_by_number[previous]
+                add(previous, 4, f"同一月份代维系统ID重复（再次出现在第{offset}行）", previous_row[4])
+            else:
+                seen_ids[system_id] = offset
 
         phone = re.sub(r"\.0$", "", _text(row[5]))
         if not re.fullmatch(r"1[3-9]\d{9}", phone):
             add(offset, 5, "手机号必须是11位中国大陆手机号", row[5])
 
-        category = _text(row[6])
         position = _text(row[7])
         if category not in CATEGORIES:
             add(offset, 6, "人员类别不在允许范围内", row[6])
@@ -591,11 +593,17 @@ async def audit_upload(
                 now_text(),
             ),
         )
-        for row in rows:
+        for row_index, row in enumerate(rows, start=1):
             data = {header: _json_value(value) for header, value in zip(PAYROLL_HEADERS, row)}
             data["月份"] = month
             data["地市"] = city
             data["手机号"] = re.sub(r"\.0$", "", _text(row[5]))
+            category = _text(row[6])
+            stored_system_id = (
+                _text(row[4])
+                if category == "家客装维人员"
+                else f"__optional_non_home__{row_index}"
+            )
             conn.execute(
                 """INSERT INTO payroll_records(
                    submission_id,month,city,maintenance_system_id,data_json,created_at)
@@ -604,7 +612,7 @@ async def audit_upload(
                     submission_id,
                     month,
                     city,
-                    _text(row[4]),
+                    stored_system_id,
                     json.dumps(data, ensure_ascii=False),
                     now_text(),
                 ),
@@ -635,12 +643,13 @@ async def audit_upload(
 
 def cleanup_temporary_results() -> None:
     cutoff = datetime.now().timestamp() - 3600
-    for path in PAYROLL_TEMP_DIR.glob("*.xlsx"):
-        try:
-            if path.stat().st_mtime < cutoff:
-                path.unlink(missing_ok=True)
-        except OSError:
-            continue
+    for pattern in ("*.xlsx", "*.zip"):
+        for path in PAYROLL_TEMP_DIR.glob(pattern):
+            try:
+                if path.stat().st_mtime < cutoff:
+                    path.unlink(missing_ok=True)
+            except OSError:
+                continue
 
 
 def payroll_context(user: dict[str, Any], city: str | None = None) -> dict[str, Any]:
@@ -804,6 +813,159 @@ def get_submission_file(user: dict[str, Any], submission_id: str) -> Path:
         if not path.exists():
             raise HTTPException(404, "当前有效附件不存在")
         return path
+
+
+def build_submission_archive(
+    user: dict[str, Any], submission_ids: list[str]
+) -> tuple[Path, str]:
+    """将用户勾选的当前有效附件打包，每份月度数据仍保持为独立文件。"""
+    require_payroll_access(user, export=True)
+    ids = list(dict.fromkeys(item.strip() for item in submission_ids if item.strip()))
+    if not ids:
+        raise HTTPException(422, "请至少选择一条可下载的提交记录")
+    if len(ids) > 300:
+        raise HTTPException(422, "单次最多批量下载300条提交记录")
+    placeholders = ",".join("?" for _ in ids)
+    with connection() as conn:
+        rows = conn.execute(
+            f"""SELECT id,city,month,original_filename,original_path,is_current
+                FROM payroll_submissions WHERE id IN ({placeholders})""",
+            ids,
+        ).fetchall()
+        rows_by_id = {row["id"]: row for row in rows}
+        if len(rows_by_id) != len(ids):
+            raise HTTPException(404, "部分所选提交记录不存在或已删除")
+        ordered_rows = [rows_by_id[item_id] for item_id in ids]
+        if user["role"] == "city_uploader" and any(
+            row["city"] != user.get("city") for row in ordered_rows
+        ):
+            raise HTTPException(403, "无权下载其他地市的薪酬附件")
+        unavailable = [
+            row
+            for row in ordered_rows
+            if not row["is_current"]
+            or not row["original_path"]
+            or not Path(row["original_path"]).exists()
+        ]
+        if unavailable:
+            raise HTTPException(422, "批量下载仅支持“当前有效”且附件仍存在的记录")
+
+        archive_name = f"装维薪酬批量下载_{datetime.now().strftime('%Y%m%d_%H%M%S')}.zip"
+        archive_path = PAYROLL_TEMP_DIR / f"payroll_batch_{uuid.uuid4().hex}.zip"
+        used_names: set[str] = set()
+        with zipfile.ZipFile(archive_path, "w", zipfile.ZIP_DEFLATED) as archive:
+            for row in ordered_rows:
+                original_name = Path(row["original_filename"]).name
+                entry_name = f"{row['city']}_{row['month']}_{original_name}"
+                if entry_name in used_names:
+                    stem = Path(entry_name).stem
+                    suffix = Path(entry_name).suffix
+                    entry_name = f"{stem}_{row['id'][:8]}{suffix}"
+                used_names.add(entry_name)
+                archive.write(Path(row["original_path"]), arcname=entry_name)
+        audit(
+            conn,
+            user=user,
+            action="payroll.submission.batch_export",
+            object_type="payroll_submission",
+            object_id=",".join(ids),
+            summary=f"批量下载{len(ids)}份薪酬明细附件",
+        )
+    return archive_path, archive_name
+
+
+def export_filtered_records(
+    user: dict[str, Any],
+    city: str | None,
+    year: str | None,
+    month: str | None = None,
+    status: str | None = None,
+    start_month: str | None = None,
+    end_month: str | None = None,
+) -> tuple[Path, str]:
+    """把当前筛选结果中仍有效的薪酬明细汇总到一张工作表。"""
+    require_payroll_access(user, export=True)
+    submissions = list_submissions(
+        user, city, year, month, status, start_month, end_month
+    )
+    current_ids = [row["id"] for row in submissions if row["downloadable"]]
+    if not current_ids:
+        raise HTTPException(422, "当前筛选结果没有可汇总的有效薪酬明细")
+
+    placeholders = ",".join("?" for _ in current_ids)
+    with connection() as conn:
+        rows = conn.execute(
+            f"""SELECT r.data_json FROM payroll_records r
+                JOIN payroll_submissions s ON s.id=r.submission_id
+                WHERE r.submission_id IN ({placeholders}) AND s.is_current=1
+                ORDER BY r.month,r.city,r.id""",
+            current_ids,
+        ).fetchall()
+        if not rows:
+            raise HTTPException(422, "当前筛选结果没有可汇总的有效薪酬明细")
+
+        workbook = Workbook()
+        sheet = workbook.active
+        sheet.title = "装维薪酬明细"
+        sheet.append(PAYROLL_HEADERS)
+        for row in rows:
+            data = json.loads(row["data_json"])
+            values: list[Any] = []
+            for header in PAYROLL_HEADERS:
+                value = data.get(header)
+                if header in {"入职时间", "离职时间（非必填）"} and value:
+                    try:
+                        value = date.fromisoformat(str(value)[:10])
+                    except ValueError:
+                        pass
+                values.append(value)
+            sheet.append(values)
+
+        header_fill = PatternFill("solid", fgColor="1677FF")
+        for cell in sheet[1]:
+            cell.fill = header_fill
+            cell.font = Font(color="FFFFFF", bold=True)
+            cell.alignment = Alignment(horizontal="center", vertical="center")
+        sheet.freeze_panes = "A2"
+        sheet.auto_filter.ref = f"A1:AB{sheet.max_row}"
+        sheet.sheet_view.showGridLines = False
+        sheet.row_dimensions[1].height = 28
+        widths = [12, 12, 14, 12, 18, 16, 18, 16, 14, 14, 14, 18] + [20] * 16
+        for index, width in enumerate(widths, start=1):
+            sheet.column_dimensions[chr(64 + index) if index <= 26 else f"A{chr(64 + index - 26)}"].width = width
+        for row_index in range(2, sheet.max_row + 1):
+            sheet.cell(row_index, 1).number_format = "@"
+            sheet.cell(row_index, 5).number_format = "@"
+            sheet.cell(row_index, 6).number_format = "@"
+            for column in (11, 12):
+                sheet.cell(row_index, column).number_format = "yyyy/mm/dd"
+            for column in range(13, 17):
+                sheet.cell(row_index, column).number_format = "#,##0"
+            for column in range(17, 29):
+                sheet.cell(row_index, column).number_format = "#,##0.00"
+
+        scope = user.get("city") if user["role"] == "city_uploader" else city
+        scope_label = scope or "全省"
+        if month:
+            period_label = month
+        elif start_month and end_month:
+            period_label = f"{start_month}-{end_month}"
+        elif year:
+            period_label = year
+        else:
+            period_label = "全部月份"
+        filename = f"{scope_label}装维薪酬明细汇总_{period_label}.xlsx"
+        output_path = PAYROLL_TEMP_DIR / f"payroll_export_{uuid.uuid4().hex}.xlsx"
+        workbook.save(output_path)
+        audit(
+            conn,
+            user=user,
+            action="payroll.records.export",
+            object_type="payroll_record",
+            object_id=",".join(current_ids),
+            summary=f"导出{scope_label}{period_label}薪酬明细{len(rows)}条",
+        )
+    return output_path, filename
 
 
 def get_result_file(user: dict[str, Any], token: str) -> Path:

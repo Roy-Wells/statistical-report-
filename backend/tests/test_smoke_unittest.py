@@ -1,10 +1,18 @@
 import json
 import os
+import secrets
 import shutil
 import tempfile
 import unittest
+import zipfile
 from datetime import date
 from io import BytesIO
+
+# 测试凭据：优先从环境变量 TEST_SEED_PASSWORD 读取；未设置则在运行时随机生成。
+# 安全要求：源码/测试代码中不得保留任何口令字面量。
+TEST_PASSWORD = os.environ.get("TEST_SEED_PASSWORD") or ("Tp" + secrets.token_urlsafe(12))
+# 供数据库初始化种子账号使用，必须在导入 app 之前设置
+os.environ["SEED_INITIAL_PASSWORD"] = TEST_PASSWORD
 
 TEST_DATA_DIR = tempfile.mkdtemp(prefix="indicator-platform-test-")
 os.environ["DATA_DIR"] = TEST_DATA_DIR
@@ -27,7 +35,7 @@ class PlatformSmokeTests(unittest.TestCase):
         self.client = self.client_context.__enter__()
         response = self.client.post(
             "/api/auth/login",
-            json={"username": "admin", "password": "Admin@123"},
+            json={"username": "admin", "password": TEST_PASSWORD},
         )
         self.assertEqual(response.status_code, 200)
         self.headers = {
@@ -58,7 +66,7 @@ class PlatformSmokeTests(unittest.TestCase):
     def test_viewer_cannot_open_admin_api(self) -> None:
         response = self.client.post(
             "/api/auth/login",
-            json={"username": "viewer", "password": "Viewer@123"},
+            json={"username": "viewer", "password": TEST_PASSWORD},
         )
         viewer_headers = {
             "Authorization": f"Bearer {response.json()['access_token']}"
@@ -130,6 +138,10 @@ class PlatformSmokeTests(unittest.TestCase):
         instruction_row: bool = False,
         city: str = "南昌市",
         month: str = "202609",
+        category: str = "家客装维人员",
+        position: str = "片区维护",
+        system_id: str = "DW001",
+        row_count: int = 1,
     ) -> bytes:
         workbook = Workbook()
         sheet = workbook.active
@@ -138,46 +150,68 @@ class PlatformSmokeTests(unittest.TestCase):
         if instruction_row:
             sheet.append(["必填。上传前请删除本说明行。"] * len(PAYROLL_HEADERS))
         else:
-            sheet.append(
-                [
-                    month,
-                    city,
-                    "东湖区",
-                    "张三",
-                    "DW001",
-                    "123" if bad_phone else "13800138000",
-                    "家客装维人员",
-                    "片区维护",
-                    "城区",
-                    "在职",
-                    date(2026, 1, 1),
-                    None,
-                    100,
-                    20,
-                    5,
-                    12,
-                    1000,
-                    200,
-                    50,
-                    -10,
-                    1240,
-                    100,
-                    50,
-                    100,
-                    9999 if bad_y else 1390,
-                    20,
-                    1270,
-                    200,
-                ]
-            )
+            for row_index in range(row_count):
+                sheet.append(
+                    [
+                        month,
+                        city,
+                        "东湖区",
+                        f"张三{row_index + 1}" if row_count > 1 else "张三",
+                        system_id,
+                        "123" if bad_phone else f"13800138{row_index:03d}",
+                        category,
+                        position,
+                        "城区",
+                        "在职",
+                        date(2026, 1, 1),
+                        None,
+                        100,
+                        20,
+                        5,
+                        12,
+                        1000,
+                        200,
+                        50,
+                        -10,
+                        1240,
+                        100,
+                        50,
+                        100,
+                        9999 if bad_y else 1390,
+                        20,
+                        1270,
+                        200,
+                    ]
+                )
         stream = BytesIO()
         workbook.save(stream)
         return stream.getvalue()
 
     def payroll_headers(self) -> dict[str, str]:
+        """地市填报账号不再由种子创建（安全整改），测试内通过管理员接口自建。
+
+        这样既避免依赖硬编码的默认账号/口令，也保证用例自包含。
+        """
+        users_resp = self.client.get("/api/admin/users", headers=self.headers)
+        self.assertEqual(users_resp.status_code, 200, users_resp.text)
+        department_id = users_resp.json()[0]["department_id"]
+        username = "test_payroll_uploader"
+        create = self.client.post(
+            "/api/admin/users",
+            headers=self.headers,
+            json={
+                "username": username,
+                "display_name": "测试填报员",
+                "password": TEST_PASSWORD,
+                "role": "city_uploader",
+                "department_id": department_id,
+                "city": "南昌市",
+            },
+        )
+        self.assertIn(create.status_code, (200, 409), create.text)
         response = self.client.post(
             "/api/auth/login",
-            json={"username": "nanchang_payroll", "password": "Payroll@123"},
+            json={"username": username, "password": TEST_PASSWORD},
         )
         self.assertEqual(response.status_code, 200, response.text)
         self.assertEqual(response.json()["user"]["city"], "南昌市")
@@ -267,6 +301,51 @@ class PlatformSmokeTests(unittest.TestCase):
         self.assertEqual(structural.status_code, 422)
         self.assertIn("删除第2行", structural.text)
 
+    def test_system_id_is_only_validated_for_home_maintenance_staff(self) -> None:
+        non_home = self.client.post(
+            "/api/payroll/audit",
+            headers=self.headers,
+            data={"month": "202604", "city": "南昌市"},
+            files={
+                "file": (
+                    "后台人员薪酬_202604.xlsx",
+                    self.payroll_file(
+                        month="202604",
+                        category="后台人员",
+                        position="数据组",
+                        system_id="",
+                        row_count=2,
+                    ),
+                )
+            },
+        )
+        self.assertEqual(non_home.status_code, 200, non_home.text)
+        self.assertEqual(non_home.json()["status"], "passed")
+        records = self.client.get(
+            "/api/payroll/records?city=南昌市&month=202604", headers=self.headers
+        )
+        self.assertEqual(records.status_code, 200, records.text)
+        self.assertEqual(records.json()["total"], 2)
+        self.assertTrue(
+            all(row["代维系统ID"] in (None, "") for row in records.json()["rows"])
+        )
+
+        home_without_id = self.client.post(
+            "/api/payroll/audit",
+            headers=self.headers,
+            data={"month": "202605", "city": "南昌市"},
+            files={
+                "file": (
+                    "家客人员缺少ID_202605.xlsx",
+                    self.payroll_file(month="202605", system_id=""),
+                )
+            },
+        )
+        self.assertEqual(home_without_id.status_code, 200, home_without_id.text)
+        self.assertEqual(home_without_id.json()["status"], "failed")
+        reasons = "；".join(item["reason"] for item in home_without_id.json()["issues"])
+        self.assertIn("家客装维人员的代维系统ID不能为空", reasons)
+
     def test_admin_rejects_zhejiang_city_binding(self) -> None:
         response = self.client.post(
             "/api/admin/users",
@@ -341,7 +420,7 @@ class PlatformSmokeTests(unittest.TestCase):
 
         viewer_login = self.client.post(
             "/api/auth/login",
-            json={"username": "viewer", "password": "Viewer@123"},
+            json={"username": "viewer", "password": TEST_PASSWORD},
         )
         viewer_headers = {
             "Authorization": f"Bearer {viewer_login.json()['access_token']}"
@@ -638,6 +717,59 @@ class PlatformSmokeTests(unittest.TestCase):
             headers=self.headers,
         )
         self.assertEqual(incomplete_range.status_code, 422)
+
+    def test_payroll_batch_and_filtered_full_download(self) -> None:
+        submission_ids: list[str] = []
+        for city, month in (("赣州市", "202601"), ("九江市", "202602")):
+            response = self.client.post(
+                "/api/payroll/audit",
+                headers=self.headers,
+                data={"month": month, "city": city},
+                files={
+                    "file": (
+                        f"{city}薪酬_{month}.xlsx",
+                        self.payroll_file(city=city, month=month),
+                    )
+                },
+            )
+            self.assertEqual(response.status_code, 200, response.text)
+            self.assertEqual(response.json()["status"], "passed")
+            submission_ids.append(response.json()["submission_id"])
+
+        batch = self.client.post(
+            "/api/payroll/submissions/batch-download",
+            headers=self.headers,
+            json={"ids": submission_ids},
+        )
+        self.assertEqual(batch.status_code, 200, batch.text)
+        self.assertEqual(batch.headers["content-type"], "application/zip")
+        with zipfile.ZipFile(BytesIO(batch.content)) as archive:
+            names = archive.namelist()
+            self.assertEqual(len(names), 2)
+            self.assertTrue(any("赣州市_202601" in name for name in names))
+            self.assertTrue(any("九江市_202602" in name for name in names))
+
+        exported = self.client.get(
+            "/api/payroll/submissions/export?start_month=202601&end_month=202602&status=current",
+            headers=self.headers,
+        )
+        self.assertEqual(exported.status_code, 200, exported.text)
+        self.assertIn("spreadsheetml", exported.headers["content-type"])
+        workbook = load_workbook(BytesIO(exported.content), data_only=True)
+        sheet = workbook["装维薪酬明细"]
+        self.assertEqual([cell.value for cell in sheet[1]], PAYROLL_HEADERS)
+        self.assertEqual(sheet.max_row, 3)
+        self.assertEqual({sheet.cell(2, 2).value, sheet.cell(3, 2).value}, {"赣州市", "九江市"})
+
+        city_export = self.client.get(
+            "/api/payroll/submissions/export?start_month=202601&end_month=202602&city=赣州市",
+            headers=self.headers,
+        )
+        self.assertEqual(city_export.status_code, 200, city_export.text)
+        city_workbook = load_workbook(BytesIO(city_export.content), data_only=True)
+        city_sheet = city_workbook["装维薪酬明细"]
+        self.assertEqual(city_sheet.max_row, 2)
+        self.assertEqual(city_sheet.cell(2, 2).value, "赣州市")
 
 
 if __name__ == "__main__":

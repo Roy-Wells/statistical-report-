@@ -29,6 +29,8 @@ from .payroll_service import (
     JIANGXI_CITIES,
     active_template_path,
     audit_upload,
+    build_submission_archive,
+    export_filtered_records,
     get_result_file,
     get_submission_file,
     list_records as list_payroll_records,
@@ -555,6 +557,45 @@ def payroll_submissions(
 ) -> list[dict[str, Any]]:
     return list_payroll_submissions(
         user, city, year, month, status, start_month, end_month
+    )
+
+
+@app.post("/api/payroll/submissions/batch-download")
+def payroll_submissions_batch_download(
+    payload: StringIdListPayload,
+    background_tasks: BackgroundTasks,
+    user: dict[str, Any] = Depends(current_user),
+) -> FileResponse:
+    path, filename = build_submission_archive(user, payload.ids)
+    background_tasks.add_task(path.unlink, missing_ok=True)
+    return FileResponse(
+        path,
+        filename=filename,
+        media_type="application/zip",
+        background=background_tasks,
+    )
+
+
+@app.get("/api/payroll/submissions/export")
+def payroll_submissions_export(
+    background_tasks: BackgroundTasks,
+    city: str | None = None,
+    year: str | None = None,
+    month: str | None = None,
+    status: str | None = None,
+    start_month: str | None = None,
+    end_month: str | None = None,
+    user: dict[str, Any] = Depends(current_user),
+) -> FileResponse:
+    path, filename = export_filtered_records(
+        user, city, year, month, status, start_month, end_month
+    )
+    background_tasks.add_task(path.unlink, missing_ok=True)
+    return FileResponse(
+        path,
+        filename=filename,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        background=background_tasks,
     )
 
 
