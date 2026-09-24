@@ -52,7 +52,7 @@ CREATE TABLE IF NOT EXISTS users (
   username TEXT NOT NULL UNIQUE,
   display_name TEXT NOT NULL,
   password_hash TEXT NOT NULL,
-  role TEXT NOT NULL CHECK(role IN ('admin','designer','viewer','city_uploader')),
+  role TEXT NOT NULL CHECK(role IN ('admin','designer','viewer','city_uploader','cutover_auditor')),
   department_id INTEGER NOT NULL REFERENCES departments(id),
   city TEXT,
   status TEXT NOT NULL DEFAULT 'active',
@@ -324,7 +324,7 @@ def _migrate_users_table() -> None:
         if not row:
             return
         columns = {item[1] for item in conn.execute("PRAGMA table_info(users)")}
-        if "city" in columns and "city_uploader" in (row[0] or ""):
+        if "city" in columns and "city_uploader" in (row[0] or "") and "cutover_auditor" in (row[0] or ""):
             return
         conn.execute("PRAGMA foreign_keys=OFF")
         conn.execute(
@@ -333,7 +333,7 @@ def _migrate_users_table() -> None:
               username TEXT NOT NULL UNIQUE,
               display_name TEXT NOT NULL,
               password_hash TEXT NOT NULL,
-              role TEXT NOT NULL CHECK(role IN ('admin','designer','viewer','city_uploader')),
+              role TEXT NOT NULL CHECK(role IN ('admin','designer','viewer','city_uploader','cutover_auditor')),
               department_id INTEGER NOT NULL REFERENCES departments(id),
               city TEXT,
               status TEXT NOT NULL DEFAULT 'active',

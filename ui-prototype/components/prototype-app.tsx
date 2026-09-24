@@ -141,6 +141,7 @@ import {
   SettlementReport,
   UploadInspection,
 } from '@/lib/api';
+import CutoverAuditModule from '@/components/cutover-audit-module';
 
 const JIANGXI_CITIES = [
   '南昌市',
@@ -168,6 +169,8 @@ type PageKey =
   | 'report'
   | 'permissions'
   | 'system';
+
+type ModuleKey = 'analytics' | 'cutover';
 
 const pageTitles: Record<PageKey, string> = {
   dashboard: '工作台',
@@ -209,6 +212,7 @@ const chartConfig = {
 } satisfies ChartConfig;
 
 export default function PrototypeApp() {
+  const [module, setModule] = useState<ModuleKey>('analytics');
   const [page, setPage] = useState<PageKey>('dashboard');
   const [user, setUser] = useState<CurrentUser | null>(null);
   const [authLoading, setAuthLoading] = useState(true);
@@ -226,7 +230,10 @@ export default function PrototypeApp() {
       return;
     }
     api<CurrentUser>('/auth/me')
-      .then(setUser)
+      .then((currentUser) => {
+        setUser(currentUser);
+        setModule(currentUser.role === 'cutover_auditor' ? 'cutover' : 'analytics');
+      })
       .catch(() => clearToken())
       .finally(() => setAuthLoading(false));
   }, []);
@@ -236,6 +243,7 @@ export default function PrototypeApp() {
     clearToken();
     setUser(null);
     setPage('dashboard');
+    setModule('analytics');
   };
 
   if (authLoading) {
@@ -255,6 +263,7 @@ export default function PrototypeApp() {
         onLogin={(loggedInUser) => {
           setUser(loggedInUser);
           setPage('dashboard');
+          setModule(loggedInUser.role === 'cutover_auditor' ? 'cutover' : 'analytics');
           flash('登录成功，欢迎回来');
         }}
       />
@@ -269,14 +278,23 @@ export default function PrototypeApp() {
 
   return (
     <main className="min-h-screen bg-[#f5f7fb] text-slate-900">
-      <Sidebar
+      <Topbar
+        title={module === 'analytics' ? pageTitles[page] : '智能割接稽核'}
+        module={module}
+        onModuleChange={(next) => { setModule(next); setMobileNav(false); window.scrollTo({ top: 0 }); }}
+        openMobile={() => setMobileNav(true)}
+        onLogout={logout}
+        user={user}
+        flash={flash}
+      />
+      {user.role !== 'cutover_auditor' && module === 'analytics' && <Sidebar
         page={page}
         navigate={navigate}
         onLogout={logout}
         user={user}
         className="hidden lg:flex"
-      />
-      {mobileNav && (
+      />}
+      {user.role !== 'cutover_auditor' && module === 'analytics' && mobileNav && (
         <>
           <div
             className="fixed inset-0 z-40 bg-slate-950/20 backdrop-blur-sm lg:hidden"
@@ -293,14 +311,7 @@ export default function PrototypeApp() {
       )}
 
       <section className="min-w-0 lg:pl-[232px]">
-        <Topbar
-          title={pageTitles[page]}
-          openMobile={() => setMobileNav(true)}
-          onLogout={logout}
-          user={user}
-          flash={flash}
-        />
-        <div className="mx-auto max-w-[1540px] p-4 md:p-7 xl:p-8">
+        {user.role === 'cutover_auditor' ? <CutoverAuditModule user={user} /> : <div className="mx-auto max-w-[1540px] p-4 md:p-7 xl:p-8">
           {page === 'dashboard' && (
             <DashboardScreen navigate={navigate} user={user} />
           )}
@@ -326,7 +337,7 @@ export default function PrototypeApp() {
           {page === 'report' && <ReportScreen flash={flash} />}
           {page === 'permissions' && <PermissionsScreen flash={flash} />}
           {page === 'system' && <SystemScreen flash={flash} />}
-        </div>
+        </div>}
       </section>
 
       {notice && (
@@ -526,11 +537,8 @@ function Sidebar({
 }) {
   return (
     <aside
-      className={`fixed inset-y-0 left-0 w-[232px] flex-col border-r border-slate-200/80 bg-white ${className ?? ''}`}
+      className={`fixed bottom-0 left-0 top-[72px] w-[232px] flex-col border-r border-slate-200/80 bg-white ${className ?? ''}`}
     >
-      <div className="flex h-[72px] items-center border-b border-slate-100 px-5">
-        <Logo />
-      </div>
       <nav
         className="flex-1 space-y-1 overflow-y-auto px-3 py-4"
         aria-label="主导航"
@@ -682,12 +690,16 @@ function NavItem({
 
 function Topbar({
   title,
+  module,
+  onModuleChange,
   openMobile,
   onLogout,
   user,
   flash,
 }: {
   title: string;
+  module: ModuleKey;
+  onModuleChange: (module: ModuleKey) => void;
   openMobile: () => void;
   onLogout: () => void;
   user: CurrentUser;
@@ -697,8 +709,9 @@ function Topbar({
 
   return (
     <>
-      <header className="sticky top-0 z-30 flex h-[72px] items-center justify-between border-b border-slate-200/80 bg-white/92 px-4 backdrop-blur-xl md:px-7">
+      <header className="sticky top-0 z-50 flex h-[72px] items-center justify-between border-b border-slate-200/80 bg-white/95 px-4 backdrop-blur-xl md:px-6">
         <div className="flex min-w-0 items-center gap-3">
+          <div className="hidden w-[210px] shrink-0 lg:block"><Logo /></div>
           <button
             aria-label="打开导航"
             onClick={openMobile}
@@ -709,13 +722,11 @@ function Topbar({
           <div className="hidden text-sm font-semibold text-slate-800 sm:block lg:hidden">
             {title}
           </div>
-          <div className="relative hidden w-[330px] lg:block">
-            <Search className="absolute left-3 top-1/2 size-4 -translate-y-1/2 text-slate-400" />
-            <Input
-              className="h-9 bg-slate-50/70 pl-9"
-              placeholder="搜索数据表、报表或指标"
-            />
-          </div>
+          {user.role === 'cutover_auditor' ? (
+            <div className="flex h-10 items-center gap-2 rounded-xl bg-blue-50 px-4 text-sm font-semibold text-blue-700"><ShieldCheck className="size-4" />智能割接稽核</div>
+          ) : (
+            <div className="flex h-10 items-center gap-2 rounded-xl bg-blue-50 px-4 text-sm font-semibold text-blue-700"><BarChart3 className="size-4" />指标分析</div>
+          )}
         </div>
         <div className="flex items-center gap-2">
           <button
@@ -795,6 +806,7 @@ function UserCenterDialog({
     designer: '报表设计者',
     viewer: '普通查看者',
     city_uploader: '地市填报员',
+    cutover_auditor: '割接审核员',
   };
 
   const clearPasswordForm = () => {
@@ -5744,7 +5756,7 @@ function PermissionsScreen({ flash }: { flash: (s: string) => void }) {
     }
   };
 
-  const roleName: Record<string, string> = { admin: '管理员', designer: '报表设计者', viewer: '普通查看者', city_uploader: '地市填报员' };
+  const roleName: Record<string, string> = { admin: '管理员', designer: '报表设计者', viewer: '普通查看者', city_uploader: '地市填报员', cutover_auditor: '割接审核员' };
   const tablePermissionRows = permissionData.table_permissions.map((row) => [
     row.table_name,
     row.department_name,
@@ -5868,7 +5880,7 @@ function PermissionsScreen({ flash }: { flash: (s: string) => void }) {
                 <FormRow label="姓名"><Input value={form.display_name} onChange={(e) => setForm({ ...form, display_name: e.target.value })} /></FormRow>
                 <FormRow label="登录账号"><Input value={form.username} onChange={(e) => setForm({ ...form, username: e.target.value })} /></FormRow>
                 <FormRow label="初始密码"><Input type="password" value={form.password} onChange={(e) => setForm({ ...form, password: e.target.value })} placeholder="至少8位" /></FormRow>
-                <FormRow label="角色"><NativeSelect className="w-full" value={form.role} onChange={(e) => setForm({ ...form, role: e.target.value, city: e.target.value === 'city_uploader' ? form.city : '' })}><NativeSelectOption value="admin">管理员</NativeSelectOption><NativeSelectOption value="designer">报表设计者</NativeSelectOption><NativeSelectOption value="viewer">普通查看者</NativeSelectOption><NativeSelectOption value="city_uploader">地市填报员</NativeSelectOption></NativeSelect></FormRow>
+                <FormRow label="角色"><NativeSelect className="w-full" value={form.role} onChange={(e) => setForm({ ...form, role: e.target.value, city: e.target.value === 'city_uploader' ? form.city : '' })}><NativeSelectOption value="admin">管理员</NativeSelectOption><NativeSelectOption value="designer">报表设计者</NativeSelectOption><NativeSelectOption value="viewer">普通查看者</NativeSelectOption><NativeSelectOption value="city_uploader">地市填报员</NativeSelectOption><NativeSelectOption value="cutover_auditor">割接审核员</NativeSelectOption></NativeSelect></FormRow>
                 {form.role === 'city_uploader' && (
                   <FormRow label="绑定地市">
                     <NativeSelect className="w-full" value={form.city} onChange={(e) => setForm({ ...form, city: e.target.value })}>
@@ -5933,6 +5945,7 @@ function PermissionsScreen({ flash }: { flash: (s: string) => void }) {
                 <NativeSelectOption value="designer">报表设计者</NativeSelectOption>
                 <NativeSelectOption value="viewer">普通查看者</NativeSelectOption>
                 <NativeSelectOption value="city_uploader">地市填报员</NativeSelectOption>
+                <NativeSelectOption value="cutover_auditor">割接审核员</NativeSelectOption>
               </NativeSelect>
             </FormRow>
             <FormRow label="所属部门">

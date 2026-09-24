@@ -9,7 +9,7 @@ from typing import Any
 import httpx
 from fastapi import BackgroundTasks, Depends, FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field
 
@@ -24,6 +24,7 @@ from .dataset_service import (
     query_rows,
 )
 from .db import audit, connection, init_database, now_text
+from .cutover_service import extract_cutover_document
 from .formula_engine import FUNCTIONS, DISPLAY_FORMATS, validate_formula
 from .payroll_service import (
     JIANGXI_CITIES,
@@ -82,6 +83,28 @@ app.add_middleware(
     allow_headers=["*"],
 )
 security = HTTPBearer(auto_error=False)
+
+
+@app.middleware("http")
+async def isolate_cutover_auditor(request: Request, call_next):
+    """Cutover auditors may only use cutover, personal AI and account endpoints."""
+    if request.method != "OPTIONS" and request.url.path.startswith("/api/"):
+        authorization = request.headers.get("authorization", "")
+        if authorization.lower().startswith("bearer "):
+            user_id = decode_access_token(authorization.split(" ", 1)[1])
+            if user_id:
+                with connection() as conn:
+                    row = conn.execute("SELECT role FROM users WHERE id=? AND status='active'", (user_id,)).fetchone()
+                allowed = (
+                    request.url.path.startswith("/api/cutover/")
+                    or request.url.path.startswith("/api/ai/cutover-")
+                    or request.url.path == "/api/ai/config"
+                    or request.url.path.startswith("/api/auth/")
+                    or request.url.path == "/api/health"
+                )
+                if row and row["role"] == "cutover_auditor" and not allowed:
+                    return JSONResponse(status_code=403, content={"detail": "割接审核员只能访问智能割接稽核模块"})
+    return await call_next(request)
 
 
 @app.on_event("startup")
@@ -194,6 +217,11 @@ class AIAdvicePayload(BaseModel):
     question: str
     table_id: int
     current_formula: str = ""
+
+
+class CutoverSemanticPayload(BaseModel):
+    plan_text: str = Field(default="", max_length=60000)
+    review_text: str = Field(default="", max_length=60000)
 
 
 def public_user(row: Any) -> dict[str, Any]:
@@ -759,8 +787,8 @@ def users(user: dict[str, Any] = Depends(require_roles("admin"))) -> list[dict[s
 
 @app.post("/api/admin/users")
 def create_user(payload: UserPayload, request: Request, user: dict[str, Any] = Depends(require_roles("admin"))) -> dict[str, Any]:
-    if payload.role not in {"admin", "designer", "viewer", "city_uploader"}:
-        raise HTTPException(422, "角色只能是管理员、报表设计者、普通查看者或地市填报员")
+    if payload.role not in {"admin", "designer", "viewer", "city_uploader", "cutover_auditor"}:
+        raise HTTPException(422, "角色只能是管理员、报表设计者、普通查看者、地市填报员或割接审核员")
     city = payload.city if payload.role == "city_uploader" else None
     if payload.role == "city_uploader" and city not in JIANGXI_CITIES:
         raise HTTPException(422, "地市填报员必须绑定江西省地市")
@@ -782,7 +810,7 @@ def update_user(
     request: Request,
     user: dict[str, Any] = Depends(require_roles("admin")),
 ) -> dict[str, Any]:
-    if payload.role not in {"admin", "designer", "viewer", "city_uploader"}:
+    if payload.role not in {"admin", "designer", "viewer", "city_uploader", "cutover_auditor"}:
         raise HTTPException(422, "角色类型不正确")
     if payload.status not in {"active", "disabled"}:
         raise HTTPException(422, "账号状态只能是启用或停用")
@@ -1104,3 +1132,40 @@ async def ai_formula_advice(payload: AIAdvicePayload, user: dict[str, Any] = Dep
             return {"answer": answer, "shared_data": "仅字段名称、字段类型、当前公式和问题；未发送原始数据"}
     except Exception as exc:
         raise HTTPException(502, f"智能公式助手调用失败：{exc}") from exc
+
+
+@app.post("/api/cutover/extract")
+async def cutover_extract(file: UploadFile = File(...), user: dict[str, Any] = Depends(require_roles("cutover_auditor"))) -> dict[str, Any]:
+    content = await file.read()
+    if len(content) > 120 * 1024 * 1024:
+        raise HTTPException(413, "单个 Word 文件不能超过 120MB")
+    try:
+        return extract_cutover_document(file.filename or "document.docx", content)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+
+
+@app.post("/api/ai/cutover-audit")
+async def ai_cutover_audit(payload: CutoverSemanticPayload, user: dict[str, Any] = Depends(require_roles("cutover_auditor"))) -> dict[str, Any]:
+    with connection() as conn:
+        config = conn.execute("SELECT * FROM ai_configs WHERE user_id=? AND enabled=1", (user["id"],)).fetchone()
+        if not config:
+            raise HTTPException(409, "请先在系统设置中配置并启用个人 API")
+        api_key = decrypt_secret(config["encrypted_api_key"])
+    system_prompt = "你是网络割接工单稽核助手。判断每个要求章节是否存在实质内容。只有标题而正文为空应为 false；明确写明‘不涉及’应为 true。只输出 JSON：{\"plan\":{\"章节名\":true},\"review\":{\"章节名\":true}}。"
+    sections = {"plan_sections": ["割接依据", "割接影响", "割接人员", "割接准备", "割接步骤", "测试验证", "应急方案"], "review_sections": ["参会时间地点人员", "割接依据及内容", "割接操作及保障人员", "操作前准备及步骤", "高危指令", "割接影响", "测试方案", "回退措施"], "plan_text": payload.plan_text, "review_text": payload.review_text}
+    url = config["base_url"].rstrip("/")
+    if not url.endswith("/chat/completions"):
+        url += "/chat/completions"
+    try:
+        async with httpx.AsyncClient(timeout=60) as client:
+            response = await client.post(url, headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}, json={"model": config["model"], "messages": [{"role": "system", "content": system_prompt}, {"role": "user", "content": json.dumps(sections, ensure_ascii=False)}], "temperature": 0})
+            response.raise_for_status()
+            content = response.json()["choices"][0]["message"]["content"]
+            start, end = content.find("{"), content.rfind("}")
+            if start < 0 or end < start:
+                raise ValueError("模型未返回 JSON")
+            parsed = json.loads(content[start:end + 1])
+            return {"plan": parsed.get("plan", {}), "review": parsed.get("review", {})}
+    except Exception as exc:
+        raise HTTPException(502, f"割接语义稽核调用失败：{exc}") from exc

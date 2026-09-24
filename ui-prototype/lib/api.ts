@@ -8,7 +8,7 @@ export type CurrentUser = {
   id: number;
   username: string;
   display_name: string;
-  role: 'admin' | 'designer' | 'viewer' | 'city_uploader';
+  role: 'admin' | 'designer' | 'viewer' | 'city_uploader' | 'cutover_auditor';
   department_id: number;
   department_name: string;
   status: string;
