@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import type { LucideIcon } from 'lucide-react';
 import {
   AlertTriangle,
@@ -41,6 +41,7 @@ import {
   MapPin,
   KeyRound,
   Menu,
+  MessageSquarePlus,
   MoreHorizontal,
   Pencil,
   Plus,
@@ -105,7 +106,6 @@ import {
 import {
   DropdownMenu,
   DropdownMenuContent,
-  DropdownMenuGroup,
   DropdownMenuItem,
   DropdownMenuLabel,
   DropdownMenuSeparator,
@@ -142,6 +142,8 @@ import {
   UploadInspection,
 } from '@/lib/api';
 import CutoverAuditModule from '@/components/cutover-audit-module';
+import MaterialManagementModule from '@/components/material-management-module';
+import FeedbackModule from '@/components/feedback-module';
 
 const JIANGXI_CITIES = [
   '南昌市',
@@ -162,6 +164,7 @@ type PageKey =
   | 'upload'
   | 'payroll'
   | 'settlement'
+  | 'feedback'
   | 'raw'
   | 'relations'
   | 'formula'
@@ -170,13 +173,14 @@ type PageKey =
   | 'permissions'
   | 'system';
 
-type ModuleKey = 'analytics' | 'cutover';
+type ModuleKey = 'analytics' | 'cutover' | 'materials';
 
 const pageTitles: Record<PageKey, string> = {
   dashboard: '工作台',
   upload: '数据导入',
   payroll: '装维薪酬稽核',
   settlement: '装维结算费用统计',
+  feedback: '一线流程意见反馈',
   raw: '线下工单原始报表',
   relations: '表关联',
   formula: '公式设计器',
@@ -279,9 +283,15 @@ export default function PrototypeApp() {
   return (
     <main className="min-h-screen bg-[#f5f7fb] text-slate-900">
       <Topbar
-        title={module === 'analytics' ? pageTitles[page] : '智能割接稽核'}
+        title={module === 'analytics' ? pageTitles[page] : module === 'materials' ? '物资管理' : '智能割接稽核'}
         module={module}
         onModuleChange={(next) => { setModule(next); setMobileNav(false); window.scrollTo({ top: 0 }); }}
+        onOpenFeedback={(id) => {
+          window.sessionStorage.setItem('feedback-open-id', String(id));
+          setModule('analytics');
+          setPage('feedback');
+          setMobileNav(false);
+        }}
         openMobile={() => setMobileNav(true)}
         onLogout={logout}
         user={user}
@@ -311,7 +321,7 @@ export default function PrototypeApp() {
       )}
 
       <section className="min-w-0 lg:pl-[232px]">
-        {user.role === 'cutover_auditor' ? <CutoverAuditModule user={user} /> : <div className="mx-auto max-w-[1540px] p-4 md:p-7 xl:p-8">
+        {user.role === 'cutover_auditor' || module === 'cutover' ? <CutoverAuditModule user={user} /> : module === 'materials' ? <MaterialManagementModule user={user} /> : <div className="mx-auto max-w-[1540px] p-4 md:p-7 xl:p-8">
           {page === 'dashboard' && (
             <DashboardScreen navigate={navigate} user={user} />
           )}
@@ -323,6 +333,9 @@ export default function PrototypeApp() {
           )}
           {page === 'settlement' && (
             <SettlementFeeScreen user={user} flash={flash} />
+          )}
+          {page === 'feedback' && (
+            <FeedbackModule user={user} flash={flash} />
           )}
           {page === 'raw' && <RawReportScreen flash={flash} />}
           {page === 'relations' && (
@@ -565,7 +578,7 @@ function Sidebar({
             onClick={() => navigate('raw')}
           />
         )}
-        {(user.role === 'admin' || user.role === 'city_uploader' || user.payroll_access) && (
+        {(user.role === 'admin' || user.role === 'city_uploader' || user.payroll_access || user.feedback_access) && (
           <>
             <div className="px-3 pb-1 pt-4 text-[10px] font-semibold uppercase tracking-[0.12em] text-slate-400">
               专项业务
@@ -583,6 +596,15 @@ function Sidebar({
                 label="装维结算费用统计"
                 active={page === 'settlement'}
                 onClick={() => navigate('settlement')}
+                badge="新"
+              />
+            )}
+            {user.feedback_access && (
+              <NavItem
+                icon={MessageSquarePlus}
+                label="一线流程意见反馈"
+                active={page === 'feedback'}
+                onClick={() => navigate('feedback')}
                 badge="新"
               />
             )}
@@ -692,6 +714,7 @@ function Topbar({
   title,
   module,
   onModuleChange,
+  onOpenFeedback,
   openMobile,
   onLogout,
   user,
@@ -700,12 +723,42 @@ function Topbar({
   title: string;
   module: ModuleKey;
   onModuleChange: (module: ModuleKey) => void;
+  onOpenFeedback: (id: number) => void;
   openMobile: () => void;
   onLogout: () => void;
   user: CurrentUser;
   flash: (message: string) => void;
 }) {
   const [profileOpen, setProfileOpen] = useState(false);
+  const [accountMenuOpen, setAccountMenuOpen] = useState(false);
+  const accountMenuRef = useRef<HTMLDivElement>(null);
+  const [notifications, setNotifications] = useState<Array<{ id: number; title: string; body: string; object_type?: string; object_id?: string; is_read: number; created_at: string }>>([]);
+  const [unread, setUnread] = useState(0);
+
+  useEffect(() => {
+    if (user.role === 'cutover_auditor') return;
+    api<{ items: typeof notifications; unread: number }>('/notifications')
+      .then((result) => { setNotifications(result.items); setUnread(result.unread); })
+      .catch(() => undefined);
+  }, [user.id]);
+
+  useEffect(() => {
+    if (!accountMenuOpen) return;
+    const closeOnOutsideClick = (event: MouseEvent) => {
+      if (!accountMenuRef.current?.contains(event.target as Node)) setAccountMenuOpen(false);
+    };
+    document.addEventListener('mousedown', closeOnOutsideClick);
+    return () => document.removeEventListener('mousedown', closeOnOutsideClick);
+  }, [accountMenuOpen]);
+
+  const openNotification = async (item: (typeof notifications)[number]) => {
+    if (!item.is_read) {
+      api(`/notifications/${item.id}/read`, { method: 'PATCH' }).catch(() => undefined);
+      setNotifications((rows) => rows.map((row) => row.id === item.id ? { ...row, is_read: 1 } : row));
+      setUnread((value) => Math.max(0, value - 1));
+    }
+    if (item.object_type === 'feedback' && item.object_id) onOpenFeedback(Number(item.object_id));
+  };
 
   return (
     <>
@@ -724,22 +777,40 @@ function Topbar({
           </div>
           {user.role === 'cutover_auditor' ? (
             <div className="flex h-10 items-center gap-2 rounded-xl bg-blue-50 px-4 text-sm font-semibold text-blue-700"><ShieldCheck className="size-4" />智能割接稽核</div>
+          ) : user.role === 'admin' ? (
+            <div className="flex items-center rounded-xl bg-slate-100 p-1">
+              <button onClick={() => onModuleChange('analytics')} className={`flex h-9 items-center gap-2 rounded-lg px-3 text-sm font-semibold transition ${module === 'analytics' ? 'bg-white text-blue-700 shadow-sm' : 'text-slate-500 hover:text-slate-800'}`}><BarChart3 className="size-4" />指标分析</button>
+              <button onClick={() => onModuleChange('cutover')} className={`flex h-9 items-center gap-2 rounded-lg px-3 text-sm font-semibold transition ${module === 'cutover' ? 'bg-white text-blue-700 shadow-sm' : 'text-slate-500 hover:text-slate-800'}`}><ShieldCheck className="size-4" />智能割接稽核</button>
+              <button onClick={() => onModuleChange('materials')} className={`flex h-9 items-center gap-2 rounded-lg px-3 text-sm font-semibold transition ${module === 'materials' ? 'bg-white text-blue-700 shadow-sm' : 'text-slate-500 hover:text-slate-800'}`}><Database className="size-4" />物资管理</button>
+            </div>
           ) : (
             <div className="flex h-10 items-center gap-2 rounded-xl bg-blue-50 px-4 text-sm font-semibold text-blue-700"><BarChart3 className="size-4" />指标分析</div>
           )}
         </div>
         <div className="flex items-center gap-2">
-          <button
-            aria-label="消息通知"
-            className="relative grid size-9 place-items-center rounded-lg text-slate-500 hover:bg-slate-100"
-          >
-            <Bell className="size-[18px]" />
-            <span className="absolute right-2 top-1.5 size-1.5 rounded-full bg-red-500 ring-2 ring-white" />
-          </button>
-          <div className="mx-1 h-6 w-px bg-slate-200" />
           <DropdownMenu>
-            <DropdownMenuTrigger
+            <DropdownMenuTrigger aria-label="消息通知" className="relative grid size-9 place-items-center rounded-lg text-slate-500 outline-none hover:bg-slate-100">
+              <Bell className="size-[18px]" />
+              {unread > 0 && <span className="absolute right-1 top-0.5 grid min-w-4 place-items-center rounded-full bg-red-500 px-1 text-[9px] font-bold text-white ring-2 ring-white">{unread > 9 ? '9+' : unread}</span>}
+            </DropdownMenuTrigger>
+            <DropdownMenuContent align="end" className="w-80">
+              <DropdownMenuLabel>站内消息 {unread > 0 && <span className="ml-1 text-blue-600">{unread}条未读</span>}</DropdownMenuLabel>
+              <DropdownMenuSeparator />
+              {notifications.length ? notifications.slice(0, 8).map((item) => (
+                <DropdownMenuItem key={item.id} onClick={() => openNotification(item)} className="items-start gap-3 py-3">
+                  <span className={`mt-1.5 size-2 shrink-0 rounded-full ${item.is_read ? 'bg-slate-200' : 'bg-blue-600'}`} />
+                  <span className="min-w-0"><span className="block truncate text-xs font-semibold text-slate-800">{item.title}</span><span className="mt-1 block line-clamp-2 text-[11px] leading-4 text-slate-500">{item.body}</span></span>
+                </DropdownMenuItem>
+              )) : <div className="px-4 py-8 text-center text-xs text-slate-400">暂无站内消息</div>}
+            </DropdownMenuContent>
+          </DropdownMenu>
+          <div className="mx-1 h-6 w-px bg-slate-200" />
+          <div ref={accountMenuRef} className="relative">
+            <button
+              type="button"
               aria-label="打开账号菜单"
+              aria-expanded={accountMenuOpen}
+              onClick={() => setAccountMenuOpen((value) => !value)}
               className="flex items-center gap-2 rounded-lg p-1 pr-2 outline-none transition hover:bg-slate-50 focus-visible:ring-2 focus-visible:ring-blue-200"
             >
               <Avatar size="sm" className="size-8">
@@ -753,26 +824,24 @@ function Topbar({
                   {user.department_name}
                 </div>
               </div>
-              <ChevronDown className="size-3 text-slate-400" />
-            </DropdownMenuTrigger>
-            <DropdownMenuContent align="end" sideOffset={8} className="w-60 p-2">
-              <DropdownMenuGroup>
-                <DropdownMenuLabel className="px-2 py-2">
-                  <span className="block text-sm font-semibold text-slate-900">{user.display_name}</span>
-                  <span className="mt-0.5 block font-normal text-slate-500">账号：{user.username}</span>
-                </DropdownMenuLabel>
-              </DropdownMenuGroup>
-              <DropdownMenuSeparator />
-              <DropdownMenuItem className="h-10 gap-2.5 px-2.5" onClick={() => setProfileOpen(true)}>
+              <ChevronDown className={`size-3 text-slate-400 transition ${accountMenuOpen ? 'rotate-180' : ''}`} />
+            </button>
+            {accountMenuOpen && <div className="absolute right-0 top-[calc(100%+8px)] z-[90] w-60 rounded-xl border border-slate-200 bg-white p-2 shadow-2xl">
+              <div className="px-2 py-2">
+                <span className="block text-sm font-semibold text-slate-900">{user.display_name}</span>
+                <span className="mt-0.5 block text-xs text-slate-500">账号：{user.username}</span>
+              </div>
+              <div className="my-1 h-px bg-slate-100" />
+              <button className="flex h-10 w-full items-center gap-2.5 rounded-lg px-2.5 text-sm text-slate-700 hover:bg-slate-50" onClick={() => { setAccountMenuOpen(false); setProfileOpen(true); }}>
                 <UserRound className="size-4 text-slate-500" />
                 用户中心
-              </DropdownMenuItem>
-              <DropdownMenuItem variant="destructive" className="h-10 gap-2.5 px-2.5" onClick={onLogout}>
+              </button>
+              <button className="flex h-10 w-full items-center gap-2.5 rounded-lg px-2.5 text-sm text-red-600 hover:bg-red-50" onClick={onLogout}>
                 <ArrowLeft className="size-4" />
                 退出登录
-              </DropdownMenuItem>
-            </DropdownMenuContent>
-          </DropdownMenu>
+              </button>
+            </div>}
+          </div>
         </div>
       </header>
       <UserCenterDialog

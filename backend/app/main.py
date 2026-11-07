@@ -26,6 +26,23 @@ from .dataset_service import (
 from .db import audit, connection, init_database, now_text
 from .cutover_service import extract_cutover_document
 from .formula_engine import FUNCTIONS, DISPLAY_FORMATS, validate_formula
+from .feedback_service import (
+    action as feedback_action,
+    admin_config as feedback_admin_config,
+    attachment_path as feedback_attachment_path,
+    context as feedback_context,
+    create_feedback,
+    delete_feedback,
+    detail as feedback_detail,
+    export_feedback,
+    list_feedback,
+    list_notifications,
+    overview as feedback_overview,
+    read_notification,
+    save_options as save_feedback_options,
+    save_permission as save_feedback_permission,
+    supplement as supplement_feedback,
+)
 from .payroll_service import (
     JIANGXI_CITIES,
     active_template_path,
@@ -224,6 +241,37 @@ class CutoverSemanticPayload(BaseModel):
     review_text: str = Field(default="", max_length=60000)
 
 
+class MaterialManagementStatePayload(BaseModel):
+    state: dict[str, Any]
+
+
+class FeedbackActionPayload(BaseModel):
+    action: str
+    note: str = ""
+    next_action: str = ""
+    assignee_id: int | None = None
+    adoption_status: str | None = None
+    follow_up_at: str | None = None
+    target_id: int | None = None
+    common_title: str | None = None
+    common_issue_id: int | None = None
+
+
+class FeedbackPermissionPayload(BaseModel):
+    user_id: int
+    city: str | None = None
+    can_submit: bool = False
+    can_view: bool = False
+    can_validate: bool = False
+    can_export: bool = False
+
+
+class FeedbackOptionsPayload(BaseModel):
+    business_stage: list[str] = []
+    problem_category: list[str] = []
+    involved_system: list[str] = []
+
+
 def public_user(row: Any) -> dict[str, Any]:
     return {
         "id": row["id"],
@@ -235,6 +283,7 @@ def public_user(row: Any) -> dict[str, Any]:
         "city": row["city"] if "city" in row.keys() else None,
         "payroll_access": bool(row["payroll_access"]) if "payroll_access" in row.keys() else row["role"] in {"admin", "city_uploader"},
         "payroll_export": bool(row["payroll_export"]) if "payroll_export" in row.keys() else row["role"] in {"admin", "city_uploader"},
+        "feedback_access": bool(row["feedback_access"]) if "feedback_access" in row.keys() else row["role"] in {"admin", "designer", "viewer", "city_uploader"},
         "status": row["status"],
         "must_change_password": bool(row["must_change_password"]),
     }
@@ -249,7 +298,8 @@ def current_user(credentials: HTTPAuthorizationCredentials | None = Depends(secu
     with connection() as conn:
         row = conn.execute("""SELECT u.*,d.name department_name,
           EXISTS(SELECT 1 FROM payroll_permissions pp WHERE pp.user_id=u.id AND pp.can_view=1) payroll_access,
-          EXISTS(SELECT 1 FROM payroll_permissions pp WHERE pp.user_id=u.id AND pp.can_view=1 AND pp.can_export=1) payroll_export
+          EXISTS(SELECT 1 FROM payroll_permissions pp WHERE pp.user_id=u.id AND pp.can_view=1 AND pp.can_export=1) payroll_export,
+          (u.role IN ('admin','designer','viewer','city_uploader') OR EXISTS(SELECT 1 FROM feedback_permissions fp WHERE fp.user_id=u.id AND fp.can_view=1)) feedback_access
           FROM users u JOIN departments d ON d.id=u.department_id WHERE u.id=?""", (user_id,)).fetchone()
         if not row or row["status"] != "active":
             raise HTTPException(401, "账号不存在或已停用")
@@ -279,7 +329,8 @@ def login(payload: LoginPayload, request: Request) -> dict[str, Any]:
     with connection() as conn:
         row = conn.execute("""SELECT u.*,d.name department_name,
           EXISTS(SELECT 1 FROM payroll_permissions pp WHERE pp.user_id=u.id AND pp.can_view=1) payroll_access,
-          EXISTS(SELECT 1 FROM payroll_permissions pp WHERE pp.user_id=u.id AND pp.can_view=1 AND pp.can_export=1) payroll_export
+          EXISTS(SELECT 1 FROM payroll_permissions pp WHERE pp.user_id=u.id AND pp.can_view=1 AND pp.can_export=1) payroll_export,
+          (u.role IN ('admin','designer','viewer','city_uploader') OR EXISTS(SELECT 1 FROM feedback_permissions fp WHERE fp.user_id=u.id AND fp.can_view=1)) feedback_access
           FROM users u JOIN departments d ON d.id=u.department_id WHERE u.username=?""", (payload.username.strip(),)).fetchone()
         success = bool(row and row["status"] == "active" and verify_password(payload.password, row["password_hash"]))
         audit(conn, user=public_user(row) if row else None, action="auth.login", object_type="user", object_id=row["id"] if row else payload.username, result="success" if success else "failure", ip_address=client_ip(request), summary="账号登录")
@@ -1134,6 +1185,213 @@ async def ai_formula_advice(payload: AIAdvicePayload, user: dict[str, Any] = Dep
         raise HTTPException(502, f"智能公式助手调用失败：{exc}") from exc
 
 
+@app.get("/api/feedback/context")
+def get_feedback_context(user: dict[str, Any] = Depends(current_user)) -> dict[str, Any]:
+    return feedback_context(user)
+
+
+@app.get("/api/feedback/overview")
+def get_feedback_overview(user: dict[str, Any] = Depends(current_user)) -> dict[str, Any]:
+    return feedback_overview(user)
+
+
+@app.get("/api/feedback")
+def get_feedback_list(
+    page: int = 1,
+    page_size: int = 10,
+    city: str | None = None,
+    business_stage: str | None = None,
+    problem_category: str | None = None,
+    status: str | None = None,
+    feedback_type: str | None = None,
+    assignee_id: int | None = None,
+    start_date: str | None = None,
+    end_date: str | None = None,
+    keyword: str | None = None,
+    sort: str = "updated_desc",
+    user: dict[str, Any] = Depends(current_user),
+) -> dict[str, Any]:
+    return list_feedback(
+        user,
+        page=page,
+        page_size=page_size,
+        city=city,
+        business_stage=business_stage,
+        problem_category=problem_category,
+        status=status,
+        feedback_type=feedback_type,
+        assignee_id=assignee_id,
+        start_date=start_date,
+        end_date=end_date,
+        keyword=keyword,
+        sort=sort,
+    )
+
+
+@app.post("/api/feedback")
+async def post_feedback(
+    request: Request,
+    data: str = Form(...),
+    files: list[UploadFile] = File(default=[]),
+    user: dict[str, Any] = Depends(current_user),
+) -> dict[str, Any]:
+    try:
+        payload = json.loads(data)
+    except json.JSONDecodeError as exc:
+        raise HTTPException(422, "反馈表单数据格式不正确") from exc
+    if not isinstance(payload, dict):
+        raise HTTPException(422, "反馈表单数据格式不正确")
+    result = await create_feedback(payload, files, user)
+    with connection() as conn:
+        audit(conn, user=user, action="feedback.create", object_type="feedback", object_id=result["id"],
+              ip_address=client_ip(request), summary=f"提交一线反馈 {result['code']}")
+    return result
+
+
+@app.get("/api/feedback/export")
+def get_feedback_export(
+    request: Request,
+    city: str | None = None,
+    business_stage: str | None = None,
+    problem_category: str | None = None,
+    status: str | None = None,
+    feedback_type: str | None = None,
+    assignee_id: int | None = None,
+    start_date: str | None = None,
+    end_date: str | None = None,
+    keyword: str | None = None,
+    sort: str = "updated_desc",
+    user: dict[str, Any] = Depends(current_user),
+) -> FileResponse:
+    path = export_feedback(user, {
+        "city": city,
+        "business_stage": business_stage,
+        "problem_category": problem_category,
+        "status": status,
+        "feedback_type": feedback_type,
+        "assignee_id": assignee_id,
+        "start_date": start_date,
+        "end_date": end_date,
+        "keyword": keyword,
+        "sort": sort,
+    })
+    with connection() as conn:
+        audit(conn, user=user, action="feedback.export", object_type="feedback", object_id="filtered",
+              ip_address=client_ip(request), summary="导出一线反馈筛选结果")
+    return FileResponse(path, filename=path.name)
+
+
+@app.get("/api/feedback/attachments/{attachment_id}/download")
+def download_feedback_attachment(
+    attachment_id: int,
+    request: Request,
+    user: dict[str, Any] = Depends(current_user),
+) -> FileResponse:
+    path, filename, content_type = feedback_attachment_path(attachment_id, user)
+    with connection() as conn:
+        audit(conn, user=user, action="feedback.attachment.download", object_type="feedback_attachment",
+              object_id=attachment_id, ip_address=client_ip(request), summary=f"下载反馈附件 {filename}")
+    return FileResponse(path, filename=filename, media_type=content_type)
+
+
+@app.get("/api/feedback/{feedback_id}")
+def get_feedback_detail(
+    feedback_id: int,
+    user: dict[str, Any] = Depends(current_user),
+) -> dict[str, Any]:
+    return feedback_detail(feedback_id, user)
+
+
+@app.post("/api/feedback/{feedback_id}/supplements")
+async def post_feedback_supplement(
+    feedback_id: int,
+    note: str = Form(""),
+    files: list[UploadFile] = File(default=[]),
+    user: dict[str, Any] = Depends(current_user),
+) -> dict[str, Any]:
+    return await supplement_feedback(feedback_id, note, files, user)
+
+
+@app.post("/api/feedback/{feedback_id}/actions")
+def post_feedback_action(
+    feedback_id: int,
+    payload: FeedbackActionPayload,
+    request: Request,
+    user: dict[str, Any] = Depends(current_user),
+) -> dict[str, Any]:
+    result = feedback_action(feedback_id, payload.model_dump(), user)
+    with connection() as conn:
+        audit(conn, user=user, action=f"feedback.{payload.action}", object_type="feedback",
+              object_id=feedback_id, ip_address=client_ip(request), summary=payload.note or payload.action)
+    return result
+
+
+@app.get("/api/admin/feedback/config")
+def get_feedback_admin_config(
+    user: dict[str, Any] = Depends(require_roles("admin")),
+) -> dict[str, Any]:
+    return feedback_admin_config(user)
+
+
+@app.delete("/api/admin/feedback")
+def delete_feedback_records(
+    payload: IdListPayload,
+    request: Request,
+    user: dict[str, Any] = Depends(require_roles("admin", "designer")),
+) -> dict[str, Any]:
+    result = delete_feedback(payload.ids, user)
+    with connection() as conn:
+        audit(
+            conn,
+            user=user,
+            action="feedback.batch_delete",
+            object_type="feedback",
+            object_id=",".join(str(item) for item in payload.ids),
+            ip_address=client_ip(request),
+            summary=f"批量删除一线反馈 {result['deleted']} 条：{'、'.join(result['codes'])}",
+        )
+    return result
+
+
+@app.put("/api/admin/feedback/permissions")
+def put_feedback_permission(
+    payload: FeedbackPermissionPayload,
+    request: Request,
+    user: dict[str, Any] = Depends(require_roles("admin")),
+) -> dict[str, bool]:
+    result = save_feedback_permission(payload.model_dump(), user)
+    with connection() as conn:
+        audit(conn, user=user, action="feedback.permission", object_type="user", object_id=payload.user_id,
+              ip_address=client_ip(request), summary="更新一线反馈功能权限")
+    return result
+
+
+@app.put("/api/admin/feedback/options")
+def put_feedback_options(
+    payload: FeedbackOptionsPayload,
+    request: Request,
+    user: dict[str, Any] = Depends(require_roles("admin")),
+) -> dict[str, bool]:
+    result = save_feedback_options(payload.model_dump(), user)
+    with connection() as conn:
+        audit(conn, user=user, action="feedback.options", object_type="feedback_config", object_id="options",
+              ip_address=client_ip(request), summary="更新一线反馈基础选项")
+    return result
+
+
+@app.get("/api/notifications")
+def get_notifications(user: dict[str, Any] = Depends(current_user)) -> dict[str, Any]:
+    return list_notifications(user)
+
+
+@app.patch("/api/notifications/{notification_id}/read")
+def patch_notification_read(
+    notification_id: int,
+    user: dict[str, Any] = Depends(current_user),
+) -> dict[str, bool]:
+    return read_notification(notification_id, user)
+
+
 @app.post("/api/cutover/extract")
 async def cutover_extract(file: UploadFile = File(...), user: dict[str, Any] = Depends(require_roles("cutover_auditor"))) -> dict[str, Any]:
     content = await file.read()
@@ -1143,6 +1401,32 @@ async def cutover_extract(file: UploadFile = File(...), user: dict[str, Any] = D
         return extract_cutover_document(file.filename or "document.docx", content)
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc
+
+
+@app.get("/api/material-management/state")
+def get_material_management_state(user: dict[str, Any] = Depends(require_roles("admin"))) -> dict[str, Any]:
+    with connection() as conn:
+        row = conn.execute("SELECT state_json,updated_at FROM material_management_state WHERE id=1").fetchone()
+        if not row:
+            return {"state": None, "updated_at": None}
+        return {"state": json.loads(row["state_json"]), "updated_at": row["updated_at"]}
+
+
+@app.put("/api/material-management/state")
+def put_material_management_state(payload: MaterialManagementStatePayload, request: Request, user: dict[str, Any] = Depends(require_roles("admin"))) -> dict[str, Any]:
+    serialized = json.dumps(payload.state, ensure_ascii=False)
+    if len(serialized.encode("utf-8")) > 10 * 1024 * 1024:
+        raise HTTPException(413, "物资管理数据不能超过10MB")
+    updated_at = now_text()
+    with connection() as conn:
+        conn.execute(
+            """INSERT INTO material_management_state(id,state_json,updated_by,updated_at)
+               VALUES(1,?,?,?) ON CONFLICT(id) DO UPDATE SET
+               state_json=excluded.state_json,updated_by=excluded.updated_by,updated_at=excluded.updated_at""",
+            (serialized, user["id"], updated_at),
+        )
+        audit(conn, user=user, action="material.state.update", object_type="material_management", object_id=1, ip_address=client_ip(request), summary="更新网络物资盘点管理数据")
+    return {"success": True, "updated_at": updated_at}
 
 
 @app.post("/api/ai/cutover-audit")

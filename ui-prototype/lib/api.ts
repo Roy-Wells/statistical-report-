@@ -15,6 +15,7 @@ export type CurrentUser = {
   city?: string | null;
   payroll_access?: boolean;
   payroll_export?: boolean;
+  feedback_access?: boolean;
 };
 
 export type PayrollIssue = {

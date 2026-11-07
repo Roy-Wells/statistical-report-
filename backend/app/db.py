@@ -274,6 +274,118 @@ CREATE TABLE IF NOT EXISTS settlement_fees (
 );
 CREATE INDEX IF NOT EXISTS idx_settlement_fees_month_city
   ON settlement_fees(month,city);
+CREATE TABLE IF NOT EXISTS schema_migrations (
+  version TEXT PRIMARY KEY,
+  description TEXT NOT NULL,
+  applied_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS feedback_options (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  option_type TEXT NOT NULL,
+  value TEXT NOT NULL,
+  ordinal INTEGER NOT NULL DEFAULT 0,
+  enabled INTEGER NOT NULL DEFAULT 1,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  UNIQUE(option_type,value)
+);
+CREATE TABLE IF NOT EXISTS feedback_permissions (
+  user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+  city TEXT,
+  can_submit INTEGER NOT NULL DEFAULT 0,
+  can_view INTEGER NOT NULL DEFAULT 0,
+  can_validate INTEGER NOT NULL DEFAULT 0,
+  can_export INTEGER NOT NULL DEFAULT 0,
+  updated_by INTEGER REFERENCES users(id),
+  updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS feedback_common_issues (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  code TEXT NOT NULL UNIQUE,
+  title TEXT NOT NULL,
+  description TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'open',
+  owner_id INTEGER REFERENCES users(id),
+  created_by INTEGER REFERENCES users(id),
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  closed_at TEXT,
+  deleted_at TEXT,
+  deleted_by INTEGER REFERENCES users(id)
+);
+CREATE TABLE IF NOT EXISTS feedback_items (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  code TEXT NOT NULL UNIQUE,
+  title TEXT NOT NULL,
+  feedback_type TEXT NOT NULL CHECK(feedback_type IN ('problem','suggestion')),
+  city TEXT NOT NULL,
+  county TEXT,
+  business_stage TEXT NOT NULL,
+  problem_category TEXT NOT NULL,
+  involved_system TEXT,
+  description TEXT NOT NULL,
+  impact_scope TEXT NOT NULL,
+  impact_description TEXT,
+  reproduction_steps TEXT,
+  contact_name TEXT NOT NULL,
+  contact_phone TEXT,
+  status TEXT NOT NULL DEFAULT 'pending_triage',
+  adoption_status TEXT NOT NULL DEFAULT 'pending',
+  assignee_id INTEGER REFERENCES users(id),
+  next_action TEXT,
+  follow_up_at TEXT,
+  due_at TEXT,
+  duplicate_of_id INTEGER REFERENCES feedback_items(id),
+  common_issue_id INTEGER REFERENCES feedback_common_issues(id),
+  created_by INTEGER NOT NULL REFERENCES users(id),
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  closed_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_feedback_items_city_status ON feedback_items(city,status,updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_feedback_items_created ON feedback_items(created_at DESC);
+CREATE TABLE IF NOT EXISTS feedback_events (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  feedback_id INTEGER NOT NULL REFERENCES feedback_items(id) ON DELETE CASCADE,
+  event_type TEXT NOT NULL,
+  from_status TEXT,
+  to_status TEXT,
+  note TEXT NOT NULL DEFAULT '',
+  next_action TEXT,
+  operator_id INTEGER NOT NULL REFERENCES users(id),
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_feedback_events_item ON feedback_events(feedback_id,created_at,id);
+CREATE TABLE IF NOT EXISTS feedback_attachments (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  feedback_id INTEGER NOT NULL REFERENCES feedback_items(id) ON DELETE CASCADE,
+  event_id INTEGER REFERENCES feedback_events(id) ON DELETE CASCADE,
+  original_filename TEXT NOT NULL,
+  stored_path TEXT NOT NULL,
+  content_type TEXT,
+  size_bytes INTEGER NOT NULL,
+  sha256 TEXT NOT NULL,
+  uploaded_by INTEGER NOT NULL REFERENCES users(id),
+  created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS feedback_settings (
+  key TEXT PRIMARY KEY,
+  value_json TEXT NOT NULL,
+  updated_by INTEGER REFERENCES users(id),
+  updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS notifications (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  category TEXT NOT NULL,
+  title TEXT NOT NULL,
+  body TEXT NOT NULL DEFAULT '',
+  object_type TEXT,
+  object_id TEXT,
+  is_read INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_notifications_user ON notifications(user_id,is_read,created_at DESC);
 """
 
 
@@ -359,6 +471,50 @@ def _migrate_users_table() -> None:
 
 def _migrate(conn: sqlite3.Connection) -> None:
     """Apply small idempotent local-development migrations."""
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS material_management_state (
+          id INTEGER PRIMARY KEY CHECK(id=1),
+          state_json TEXT NOT NULL,
+          updated_by INTEGER REFERENCES users(id),
+          updated_at TEXT NOT NULL
+        )"""
+    )
+    conn.execute(
+        "INSERT OR IGNORE INTO schema_migrations(version,description,applied_at) VALUES(?,?,?)",
+        ("20261106_001", "一线流程意见反馈模块基础表", now_text()),
+    )
+    feedback_columns = {row[1] for row in conn.execute("PRAGMA table_info(feedback_items)")}
+    if "deleted_at" not in feedback_columns:
+        conn.execute("ALTER TABLE feedback_items ADD COLUMN deleted_at TEXT")
+    if "deleted_by" not in feedback_columns:
+        conn.execute("ALTER TABLE feedback_items ADD COLUMN deleted_by INTEGER REFERENCES users(id)")
+    conn.execute(
+        "INSERT OR IGNORE INTO schema_migrations(version,description,applied_at) VALUES(?,?,?)",
+        ("20261106_002", "一线反馈管理员批量软删除", now_text()),
+    )
+    option_defaults = {
+        "business_stage": ["接单", "预约", "上门", "检测", "验收", "回单", "转派", "质检", "收费", "其他"],
+        "problem_category": ["流程繁琐", "系统异常", "规则不清", "工具问题", "支撑协同", "培训操作", "其他"],
+        "involved_system": ["智慧装维H5", "智慧装维PC端", "其他"],
+    }
+    for option_type, values in option_defaults.items():
+        for ordinal, value in enumerate(values):
+            conn.execute(
+                """INSERT OR IGNORE INTO feedback_options(
+                   option_type,value,ordinal,enabled,created_at,updated_at)
+                   VALUES(?,?,?,1,?,?)""",
+                (option_type, value, ordinal, now_text(), now_text()),
+            )
+    conn.execute(
+        """INSERT OR IGNORE INTO feedback_settings(key,value_json,updated_at)
+           VALUES('attachment_policy',?,?)""",
+        (json.dumps({"max_files": 5, "max_file_mb": 10, "extensions": ["jpg", "jpeg", "png", "pdf", "doc", "docx", "xls", "xlsx"]}, ensure_ascii=False), now_text()),
+    )
+    conn.execute(
+        """INSERT OR IGNORE INTO feedback_settings(key,value_json,updated_at)
+           VALUES('sla_policy',?,?)""",
+        (json.dumps({"enabled": False, "triage_hours": None, "processing_hours": None, "reminder_hours": None}, ensure_ascii=False), now_text()),
+    )
     city_map = {
         "杭州市": ("南昌市", "东湖区"),
         "宁波市": ("九江市", "浔阳区"),

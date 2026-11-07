@@ -135,6 +135,41 @@ body {
 }
 
 @layer components {
+  .feedback-readonly > section:last-child {
+    display: none;
+  }
+
+  .input {
+    height: 2.5rem;
+    border: 1px solid #dce4ef;
+    border-radius: 0.55rem;
+    background: #fff;
+    padding: 0 0.75rem;
+    color: #243148;
+    outline: none;
+  }
+
+  .input:focus {
+    border-color: #2475e9;
+    box-shadow: 0 0 0 3px rgb(36 117 233 / 12%);
+  }
+
+  .btn {
+    display: inline-flex;
+    height: 2.5rem;
+    align-items: center;
+    justify-content: center;
+    gap: 0.45rem;
+    border: 1px solid #dce4ef;
+    border-radius: 0.55rem;
+    background: #fff;
+    padding: 0 0.9rem;
+    color: #334155;
+    font-size: 0.875rem;
+  }
+
+  .btn:hover { background: #f8fafc; }
+
   .data-table {
     width: 100%;
     border-collapse: collapse;

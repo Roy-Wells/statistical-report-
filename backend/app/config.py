@@ -12,6 +12,7 @@ PAYROLL_DIR = DATA_DIR / "payroll"
 PAYROLL_TEMPLATE_DIR = PAYROLL_DIR / "templates"
 PAYROLL_CURRENT_DIR = PAYROLL_DIR / "current"
 PAYROLL_TEMP_DIR = PAYROLL_DIR / "temporary-results"
+FEEDBACK_DIR = DATA_DIR / "feedback-attachments"
 DB_PATH = DATA_DIR / "platform.db"
 APP_SECRET = os.getenv(
     "APP_SECRET", "local-development-secret-change-before-production-2026"
@@ -37,5 +38,6 @@ def ensure_directories() -> None:
         PAYROLL_TEMPLATE_DIR,
         PAYROLL_CURRENT_DIR,
         PAYROLL_TEMP_DIR,
+        FEEDBACK_DIR,
     ):
         directory.mkdir(parents=True, exist_ok=True)

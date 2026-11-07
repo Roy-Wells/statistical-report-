@@ -75,6 +75,10 @@ class PlatformSmokeTests(unittest.TestCase):
             self.client.get("/api/admin/users", headers=viewer_headers).status_code,
             403,
         )
+        feedback_context = self.client.get("/api/feedback/context", headers=viewer_headers)
+        self.assertEqual(feedback_context.status_code, 200, feedback_context.text)
+        self.assertTrue(feedback_context.json()["permissions"]["can_view"])
+        self.assertFalse(feedback_context.json()["permissions"]["can_manage"])
 
     def test_invalid_formula_is_rejected(self) -> None:
         fields = {"工单流水号": "text", "金额": "number"}
@@ -770,6 +774,158 @@ class PlatformSmokeTests(unittest.TestCase):
         city_sheet = city_workbook["装维薪酬明细"]
         self.assertEqual(city_sheet.max_row, 2)
         self.assertEqual(city_sheet.cell(2, 2).value, "赣州市")
+
+    def test_feedback_closed_loop_and_city_scope(self) -> None:
+        users_resp = self.client.get("/api/admin/users", headers=self.headers)
+        department_id = users_resp.json()[0]["department_id"]
+
+        def city_headers(username: str, city: str) -> dict[str, str]:
+            created = self.client.post(
+                "/api/admin/users",
+                headers=self.headers,
+                json={
+                    "username": username,
+                    "display_name": f"{city}反馈员",
+                    "password": TEST_PASSWORD,
+                    "role": "city_uploader",
+                    "department_id": department_id,
+                    "city": city,
+                },
+            )
+            self.assertIn(created.status_code, (200, 409), created.text)
+            logged_in = self.client.post(
+                "/api/auth/login",
+                json={"username": username, "password": TEST_PASSWORD},
+            )
+            self.assertEqual(logged_in.status_code, 200, logged_in.text)
+            return {"Authorization": f"Bearer {logged_in.json()['access_token']}"}
+
+        nanchang = city_headers("test_feedback_nanchang", "南昌市")
+        jiujiang = city_headers("test_feedback_jiujiang", "九江市")
+        feedback_context = self.client.get("/api/feedback/context", headers=nanchang)
+        self.assertEqual(feedback_context.status_code, 200, feedback_context.text)
+        self.assertEqual(feedback_context.json()["permissions"]["city"], "南昌市")
+
+        created = self.client.post(
+            "/api/feedback",
+            headers=nanchang,
+            data={
+                "data": json.dumps(
+                    {
+                        "title": "测试回单页面无法提交",
+                        "feedback_type": "problem",
+                        "city": "九江市",  # 服务端必须覆盖为账号绑定地市
+                        "county": "东湖区",
+                        "business_stage": "回单",
+                        "problem_category": "系统异常",
+                        "involved_system": "智慧装维H5",
+                        "description": "点击提交后页面没有进入完成状态。",
+                        "impact_scope": "city",
+                        "impact_description": "影响生产回单。",
+                        "reproduction_steps": "进入回单页后点击提交。",
+                        "contact_name": "测试反馈员",
+                        "contact_phone": "",
+                    },
+                    ensure_ascii=False,
+                )
+            },
+            files={"files": ("示例截图.png", b"fake-png-content", "image/png")},
+        )
+        self.assertEqual(created.status_code, 200, created.text)
+        feedback_id = created.json()["id"]
+
+        detail = self.client.get(f"/api/feedback/{feedback_id}", headers=nanchang)
+        self.assertEqual(detail.status_code, 200, detail.text)
+        self.assertEqual(detail.json()["item"]["city"], "南昌市")
+        attachment_id = detail.json()["attachments"][0]["id"]
+        self.assertEqual(
+            self.client.get(
+                f"/api/feedback/attachments/{attachment_id}/download", headers=nanchang
+            ).status_code,
+            200,
+        )
+        other_city_detail = self.client.get(
+            f"/api/feedback/{feedback_id}", headers=jiujiang
+        )
+        self.assertEqual(other_city_detail.status_code, 200, other_city_detail.text)
+        self.assertFalse(other_city_detail.json()["permissions"]["can_write_item"])
+        self.assertEqual(
+            self.client.get(
+                f"/api/feedback/attachments/{attachment_id}/download", headers=jiujiang
+            ).status_code,
+            200,
+        )
+        forbidden_supplement = self.client.post(
+            f"/api/feedback/{feedback_id}/supplements",
+            headers=jiujiang,
+            data={"note": "尝试修改其他账号的反馈"},
+        )
+        self.assertEqual(forbidden_supplement.status_code, 403)
+
+        admin_user = self.client.get("/api/auth/me", headers=self.headers).json()
+        triage = self.client.post(
+            f"/api/feedback/{feedback_id}/actions",
+            headers=self.headers,
+            json={
+                "action": "triage",
+                "note": "已完成省级研判",
+                "next_action": "定位接口异常",
+                "assignee_id": admin_user["id"],
+                "adoption_status": "not_applicable",
+            },
+        )
+        self.assertEqual(triage.status_code, 200, triage.text)
+        completed = self.client.post(
+            f"/api/feedback/{feedback_id}/actions",
+            headers=self.headers,
+            json={"action": "complete", "note": "已修复并完成测试", "next_action": "请地市验证"},
+        )
+        self.assertEqual(completed.status_code, 200, completed.text)
+        rejected = self.client.post(
+            f"/api/feedback/{feedback_id}/actions",
+            headers=nanchang,
+            json={"action": "validate_fail", "note": "复测仍未通过"},
+        )
+        self.assertEqual(rejected.status_code, 200, rejected.text)
+        self.assertEqual(rejected.json()["status"], "processing")
+        self.client.post(
+            f"/api/feedback/{feedback_id}/actions",
+            headers=self.headers,
+            json={"action": "complete", "note": "已完成第二次修复"},
+        )
+        passed = self.client.post(
+            f"/api/feedback/{feedback_id}/actions",
+            headers=nanchang,
+            json={"action": "validate_pass", "note": "地市复测通过"},
+        )
+        self.assertEqual(passed.status_code, 200, passed.text)
+        self.assertEqual(passed.json()["status"], "closed")
+
+        designer_login = self.client.post(
+            "/api/auth/login",
+            json={"username": "designer", "password": TEST_PASSWORD},
+        )
+        self.assertEqual(designer_login.status_code, 200, designer_login.text)
+        designer_headers = {
+            "Authorization": f"Bearer {designer_login.json()['access_token']}"
+        }
+        designer_detail = self.client.get(
+            f"/api/feedback/{feedback_id}", headers=designer_headers
+        )
+        self.assertTrue(designer_detail.json()["permissions"]["can_write_item"])
+        self.assertTrue(designer_detail.json()["permissions"]["can_delete"])
+        deleted = self.client.request(
+            "DELETE",
+            "/api/admin/feedback",
+            headers=designer_headers,
+            json={"ids": [feedback_id]},
+        )
+        self.assertEqual(deleted.status_code, 200, deleted.text)
+        self.assertEqual(deleted.json()["deleted"], 1)
+        self.assertEqual(
+            self.client.get(f"/api/feedback/{feedback_id}", headers=self.headers).status_code,
+            404,
+        )
 
 
 if __name__ == "__main__":
