@@ -262,6 +262,12 @@ CREATE TABLE IF NOT EXISTS payroll_permissions (
   created_by INTEGER REFERENCES users(id),
   updated_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS salary_analysis_permissions (
+  user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+  city TEXT NOT NULL,
+  created_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+  updated_at TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS settlement_fees (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   city TEXT NOT NULL,
@@ -471,6 +477,8 @@ def _migrate_users_table() -> None:
 
 def _migrate(conn: sqlite3.Connection) -> None:
     """Apply small idempotent local-development migrations."""
+    conn.execute("INSERT OR IGNORE INTO schema_migrations(version,description,applied_at) VALUES(?,?,?)",
+                 ("20261127_001", "装维薪酬分析独立地市授权", now_text()))
     conn.execute(
         """CREATE TABLE IF NOT EXISTS material_management_state (
           id INTEGER PRIMARY KEY CHECK(id=1),
@@ -488,6 +496,33 @@ def _migrate(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE feedback_items ADD COLUMN deleted_at TEXT")
     if "deleted_by" not in feedback_columns:
         conn.execute("ALTER TABLE feedback_items ADD COLUMN deleted_by INTEGER REFERENCES users(id)")
+    if "source" not in feedback_columns:
+        conn.execute("ALTER TABLE feedback_items ADD COLUMN source TEXT NOT NULL DEFAULT 'web'")
+    conn.executescript("""
+      CREATE INDEX IF NOT EXISTS idx_feedback_owner_source ON feedback_items(created_by,source,updated_at DESC);
+      CREATE TABLE IF NOT EXISTS feedback_mini_bindings (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, app_id TEXT NOT NULL, open_id TEXT NOT NULL,
+        user_id INTEGER NOT NULL REFERENCES users(id), created_at TEXT NOT NULL,
+        UNIQUE(app_id,open_id), UNIQUE(app_id,user_id)
+      );
+      CREATE TABLE IF NOT EXISTS feedback_mini_sessions (
+        token_hash TEXT PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id),
+        binding_id INTEGER REFERENCES feedback_mini_bindings(id) ON DELETE CASCADE,
+        login_mode TEXT NOT NULL, expires_at INTEGER NOT NULL, created_at TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS feedback_mini_uploads (
+        id TEXT PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id), upload_key TEXT NOT NULL,
+        filename TEXT NOT NULL, content_type TEXT NOT NULL, content BLOB NOT NULL,
+        digest TEXT NOT NULL, expires_at INTEGER NOT NULL, UNIQUE(user_id,upload_key)
+      );
+      CREATE TABLE IF NOT EXISTS feedback_mini_requests (
+        user_id INTEGER NOT NULL REFERENCES users(id), operation TEXT NOT NULL, request_key TEXT NOT NULL,
+        digest TEXT NOT NULL, response_json TEXT NOT NULL, created_at TEXT NOT NULL,
+        PRIMARY KEY(user_id,operation,request_key)
+      );
+    """)
+    conn.execute("INSERT OR IGNORE INTO schema_migrations(version,description,applied_at) VALUES(?,?,?)",
+                 ("20261126_001", "微信小程序身份绑定、反馈来源及提交幂等", now_text()))
     conn.execute(
         "INSERT OR IGNORE INTO schema_migrations(version,description,applied_at) VALUES(?,?,?)",
         ("20261106_002", "一线反馈管理员批量软删除", now_text()),

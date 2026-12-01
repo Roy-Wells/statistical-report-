@@ -2,6 +2,7 @@
 
 import { useEffect, useRef, useState } from 'react';
 import type { LucideIcon } from 'lucide-react';
+import * as XLSX from 'xlsx';
 import {
   AlertTriangle,
   ArrowLeft,
@@ -144,6 +145,7 @@ import {
 import CutoverAuditModule from '@/components/cutover-audit-module';
 import MaterialManagementModule from '@/components/material-management-module';
 import FeedbackModule from '@/components/feedback-module';
+import SalaryAnalysisModule from '@/components/salary-analysis-module';
 
 const JIANGXI_CITIES = [
   '南昌市',
@@ -164,6 +166,7 @@ type PageKey =
   | 'upload'
   | 'payroll'
   | 'settlement'
+  | 'salary-analysis'
   | 'feedback'
   | 'raw'
   | 'relations'
@@ -180,6 +183,7 @@ const pageTitles: Record<PageKey, string> = {
   upload: '数据导入',
   payroll: '装维薪酬稽核',
   settlement: '装维结算费用统计',
+  'salary-analysis': '装维薪酬分析',
   feedback: '一线流程意见反馈',
   raw: '线下工单原始报表',
   relations: '表关联',
@@ -334,6 +338,7 @@ export default function PrototypeApp() {
           {page === 'settlement' && (
             <SettlementFeeScreen user={user} flash={flash} />
           )}
+          {page === 'salary-analysis' && user.salary_analysis_access && <SalaryAnalysisModule user={user} />}
           {page === 'feedback' && (
             <FeedbackModule user={user} flash={flash} />
           )}
@@ -578,18 +583,18 @@ function Sidebar({
             onClick={() => navigate('raw')}
           />
         )}
-        {(user.role === 'admin' || user.role === 'city_uploader' || user.payroll_access || user.feedback_access) && (
+        {(user.role === 'admin' || user.role === 'city_uploader' || user.payroll_access || user.feedback_access || user.salary_analysis_access) && (
           <>
             <div className="px-3 pb-1 pt-4 text-[10px] font-semibold uppercase tracking-[0.12em] text-slate-400">
               专项业务
             </div>
-            <NavItem
+            {(user.role === 'admin' || user.role === 'city_uploader' || user.payroll_access) && <NavItem
               icon={ClipboardCheck}
               label="装维薪酬稽核"
               active={page === 'payroll'}
               onClick={() => navigate('payroll')}
               badge="新"
-            />
+            />}
             {(user.role === 'admin' || user.role === 'city_uploader') && (
               <NavItem
                 icon={Coins}
@@ -608,6 +613,7 @@ function Sidebar({
                 badge="新"
               />
             )}
+            {user.salary_analysis_access && <NavItem icon={Coins} label="装维薪酬分析" active={page === 'salary-analysis'} onClick={() => navigate('salary-analysis')} />}
           </>
         )}
         {!['viewer', 'city_uploader'].includes(user.role) && (
@@ -5701,6 +5707,10 @@ function ReportScreen({ flash }: { flash: (s: string) => void }) {
 function PermissionsScreen({ flash }: { flash: (s: string) => void }) {
   const [tab, setTab] = useState('users');
   const [open, setOpen] = useState(false);
+  const [batchOpen, setBatchOpen] = useState(false);
+  const [batchFile, setBatchFile] = useState<File | null>(null);
+  const [batchErrors, setBatchErrors] = useState<Array<{ row: number; field: string; message: string }>>([]);
+  const batchFileRef = useRef<HTMLInputElement | null>(null);
   const [editUser, setEditUser] = useState<Record<string, any> | null>(null);
   const [deleteUser, setDeleteUser] = useState<Record<string, any> | null>(null);
   const [editForm, setEditForm] = useState({
@@ -5762,6 +5772,68 @@ function PermissionsScreen({ flash }: { flash: (s: string) => void }) {
   };
 
   useEffect(loadPermissions, []);
+
+  const closeBatchDialog = () => {
+    setBatchOpen(false);
+    setBatchFile(null);
+    setBatchErrors([]);
+    if (batchFileRef.current) batchFileRef.current.value = '';
+  };
+
+  const submitBatchAccounts = async () => {
+    if (!batchFile) {
+      setBatchErrors([{ row: 0, field: '文件', message: '请先选择填写完成的 Excel 模板' }]);
+      return;
+    }
+    setLoading(true);
+    setBatchErrors([]);
+    try {
+      const body = new FormData();
+      body.append('file', batchFile);
+      const result = await api<{
+        created_count: number;
+        accounts: Array<{
+          username: string;
+          display_name: string;
+          initial_password: string;
+          role_name: string;
+          department_name: string;
+          city: string;
+        }>;
+      }>('/admin/users/batch-import', { method: 'POST', body });
+      const rows = result.accounts.map((account) => ({
+        登录账号: account.username,
+        姓名: account.display_name,
+        初始密码: account.initial_password,
+        角色: account.role_name,
+        部门: account.department_name,
+        绑定地市: account.city || '',
+        登录提示: '首次登录后请立即修改密码',
+      }));
+      const worksheet = XLSX.utils.json_to_sheet(rows);
+      worksheet['!cols'] = [
+        { wch: 24 }, { wch: 18 }, { wch: 22 }, { wch: 18 },
+        { wch: 22 }, { wch: 18 }, { wch: 30 },
+      ];
+      const workbook = XLSX.utils.book_new();
+      XLSX.utils.book_append_sheet(workbook, worksheet, '账号开通结果');
+      const dateText = new Date().toISOString().slice(0, 10).replaceAll('-', '');
+      XLSX.writeFile(workbook, `批量开通账号结果_${dateText}.xlsx`);
+      flash(`已成功开通 ${result.created_count} 个账号，开通结果表已下载`);
+      closeBatchDialog();
+      loadPermissions();
+    } catch (reason) {
+      if (reason instanceof ApiError) {
+        const detail = reason.detail as { errors?: Array<{ row: number; field: string; message: string }> } | undefined;
+        if (Array.isArray(detail?.errors)) setBatchErrors(detail.errors);
+        else setBatchErrors([{ row: 0, field: '导入', message: reason.message }]);
+      } else {
+        setBatchErrors([{ row: 0, field: '导入', message: '批量开通失败，请稍后重试' }]);
+      }
+    } finally {
+      setLoading(false);
+    }
+  };
 
   const submitConfig = async () => {
     setLoading(true);
@@ -5857,13 +5929,21 @@ function PermissionsScreen({ flash }: { flash: (s: string) => void }) {
         title="权限管理"
         description="按部门配置用户与数据权限，地市填报员账号同时绑定一个地市"
         actions={
-          <Button
-            className="bg-primary"
-            onClick={() => setOpen(true)}
-          >
-            <Plus />
-            新增配置
-          </Button>
+          <div className="flex items-center gap-2">
+            {tab === 'users' && (
+              <Button variant="outline" onClick={() => setBatchOpen(true)}>
+                <FileSpreadsheet />
+                批量开通账号
+              </Button>
+            )}
+            <Button
+              className="bg-primary"
+              onClick={() => setOpen(true)}
+            >
+              <Plus />
+              新增配置
+            </Button>
+          </div>
         }
       />
       <Tabs value={tab} onValueChange={(v) => setTab(v as string)}>
@@ -5988,6 +6068,88 @@ function PermissionsScreen({ flash }: { flash: (s: string) => void }) {
             )}
           </div>
           <DialogFooter><Button variant="outline" onClick={() => setOpen(false)}>取消</Button><Button className="bg-primary" onClick={submitConfig} disabled={loading || (tab === 'users' && form.role === 'city_uploader' && !form.city) || (tab === 'payroll' && !form.user_id)}>{loading ? '保存中…' : '保存配置'}</Button></DialogFooter>
+        </DialogContent>
+      </Dialog>
+      <Dialog open={batchOpen} onOpenChange={(value) => !value && closeBatchDialog()}>
+        <DialogContent className="max-h-[90vh] overflow-y-auto sm:max-w-[680px]">
+          <DialogHeader>
+            <DialogTitle>批量开通账号</DialogTitle>
+            <DialogDescription>
+              下载最新模板并填写账号信息，上传后系统会先校验全部数据；只有整份文件无误才会一次性开通。
+            </DialogDescription>
+          </DialogHeader>
+          <div className="space-y-4">
+            <div className="rounded-xl border border-blue-200 bg-blue-50/70 p-4">
+              <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+                <div>
+                  <div className="font-medium text-slate-900">第一步：下载 Excel 模板</div>
+                  <p className="mt-1 text-xs leading-5 text-slate-600">
+                    模板包含角色、部门和江西地市下拉选项，单次最多开通500个账号。
+                  </p>
+                </div>
+                <Button
+                  variant="outline"
+                  className="shrink-0 bg-white"
+                  onClick={() => download('/admin/users/batch-template', '批量开通账号模板.xlsx')}
+                >
+                  <Download />
+                  下载模板
+                </Button>
+              </div>
+            </div>
+
+            <div>
+              <div className="mb-2 font-medium text-slate-900">第二步：上传填写完成的模板</div>
+              <button
+                type="button"
+                className="flex min-h-36 w-full flex-col items-center justify-center rounded-xl border-2 border-dashed border-slate-300 bg-slate-50/70 px-4 py-6 text-center transition hover:border-primary hover:bg-blue-50/50"
+                onClick={() => batchFileRef.current?.click()}
+              >
+                <UploadCloud className="mb-2 size-8 text-primary" />
+                <span className="font-medium text-slate-800">
+                  {batchFile?.name || '点击选择批量账号模板'}
+                </span>
+                <span className="mt-1 text-xs text-slate-500">仅支持 .xlsx，文件不超过10MB</span>
+              </button>
+              <input
+                ref={batchFileRef}
+                type="file"
+                accept=".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+                className="sr-only"
+                onChange={(event) => {
+                  setBatchFile(event.target.files?.[0] || null);
+                  setBatchErrors([]);
+                }}
+              />
+            </div>
+
+            {batchErrors.length > 0 && (
+              <div className="rounded-xl border border-red-200 bg-red-50 p-4">
+                <div className="flex items-center gap-2 font-medium text-red-700">
+                  <AlertTriangle className="size-4" />
+                  模板校验未通过（{batchErrors.length}项）
+                </div>
+                <div className="mt-2 max-h-44 space-y-1 overflow-y-auto text-xs leading-5 text-red-700">
+                  {batchErrors.map((error, index) => (
+                    <div key={`${error.row}-${error.field}-${index}`}>
+                      {error.row > 0 ? `第${error.row}行 · ` : ''}{error.field}：{error.message}
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            <div className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs leading-5 text-amber-800">
+              开通成功后会自动下载结果表，其中包含每个账号独立生成的初始密码。请妥善保管并分别发送给账号本人；系统不会保存明文密码。
+            </div>
+          </div>
+          <DialogFooter>
+            <Button variant="outline" onClick={closeBatchDialog}>取消</Button>
+            <Button className="bg-primary" disabled={loading || !batchFile} onClick={submitBatchAccounts}>
+              <Users />
+              {loading ? '校验并开通中…' : '校验并批量开通'}
+            </Button>
+          </DialogFooter>
         </DialogContent>
       </Dialog>
       <Dialog open={Boolean(editUser)} onOpenChange={(value) => !value && setEditUser(null)}>

@@ -13,6 +13,11 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field
 
+from .account_batch_service import (
+    BatchAccountValidationError,
+    batch_create_accounts,
+    build_account_template,
+)
 from .config import FRONTEND_ORIGINS, TIMEZONE
 from .dataset_service import (
     export_table,
@@ -26,6 +31,8 @@ from .dataset_service import (
 from .db import audit, connection, init_database, now_text
 from .cutover_service import extract_cutover_document
 from .formula_engine import FUNCTIONS, DISPLAY_FORMATS, validate_formula
+from .feedback_mini import router as feedback_mini_router, revoke_binding as revoke_mini_binding
+from . import salary_analysis
 from .feedback_service import (
     action as feedback_action,
     admin_config as feedback_admin_config,
@@ -92,6 +99,7 @@ app = FastAPI(
     description="本地开发版接口服务，所有权限、导入、公式和报表查询均由服务端校验。",
     version="0.1.0",
 )
+app.include_router(feedback_mini_router)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=FRONTEND_ORIGINS,
@@ -284,6 +292,7 @@ def public_user(row: Any) -> dict[str, Any]:
         "payroll_access": bool(row["payroll_access"]) if "payroll_access" in row.keys() else row["role"] in {"admin", "city_uploader"},
         "payroll_export": bool(row["payroll_export"]) if "payroll_export" in row.keys() else row["role"] in {"admin", "city_uploader"},
         "feedback_access": bool(row["feedback_access"]) if "feedback_access" in row.keys() else row["role"] in {"admin", "designer", "viewer", "city_uploader"},
+        "salary_analysis_access": row["role"] == "admin" or (row["role"] == "city_uploader" and row["city"] in JIANGXI_CITIES) or (row["role"] in {"viewer", "designer"} and "salary_analysis_access" in row.keys() and bool(row["salary_analysis_access"])),
         "status": row["status"],
         "must_change_password": bool(row["must_change_password"]),
     }
@@ -299,7 +308,8 @@ def current_user(credentials: HTTPAuthorizationCredentials | None = Depends(secu
         row = conn.execute("""SELECT u.*,d.name department_name,
           EXISTS(SELECT 1 FROM payroll_permissions pp WHERE pp.user_id=u.id AND pp.can_view=1) payroll_access,
           EXISTS(SELECT 1 FROM payroll_permissions pp WHERE pp.user_id=u.id AND pp.can_view=1 AND pp.can_export=1) payroll_export,
-          (u.role IN ('admin','designer','viewer','city_uploader') OR EXISTS(SELECT 1 FROM feedback_permissions fp WHERE fp.user_id=u.id AND fp.can_view=1)) feedback_access
+          (u.role IN ('admin','designer','viewer','city_uploader') OR EXISTS(SELECT 1 FROM feedback_permissions fp WHERE fp.user_id=u.id AND fp.can_view=1)) feedback_access,
+          EXISTS(SELECT 1 FROM salary_analysis_permissions sp WHERE sp.user_id=u.id) salary_analysis_access
           FROM users u JOIN departments d ON d.id=u.department_id WHERE u.id=?""", (user_id,)).fetchone()
         if not row or row["status"] != "active":
             raise HTTPException(401, "账号不存在或已停用")
@@ -330,7 +340,8 @@ def login(payload: LoginPayload, request: Request) -> dict[str, Any]:
         row = conn.execute("""SELECT u.*,d.name department_name,
           EXISTS(SELECT 1 FROM payroll_permissions pp WHERE pp.user_id=u.id AND pp.can_view=1) payroll_access,
           EXISTS(SELECT 1 FROM payroll_permissions pp WHERE pp.user_id=u.id AND pp.can_view=1 AND pp.can_export=1) payroll_export,
-          (u.role IN ('admin','designer','viewer','city_uploader') OR EXISTS(SELECT 1 FROM feedback_permissions fp WHERE fp.user_id=u.id AND fp.can_view=1)) feedback_access
+          (u.role IN ('admin','designer','viewer','city_uploader') OR EXISTS(SELECT 1 FROM feedback_permissions fp WHERE fp.user_id=u.id AND fp.can_view=1)) feedback_access,
+          EXISTS(SELECT 1 FROM salary_analysis_permissions sp WHERE sp.user_id=u.id) salary_analysis_access
           FROM users u JOIN departments d ON d.id=u.department_id WHERE u.username=?""", (payload.username.strip(),)).fetchone()
         success = bool(row and row["status"] == "active" and verify_password(payload.password, row["password_hash"]))
         audit(conn, user=public_user(row) if row else None, action="auth.login", object_type="user", object_id=row["id"] if row else payload.username, result="success" if success else "failure", ip_address=client_ip(request), summary="账号登录")
@@ -343,6 +354,30 @@ def login(payload: LoginPayload, request: Request) -> dict[str, Any]:
 @app.get("/api/auth/me")
 def me(user: dict[str, Any] = Depends(current_user)) -> dict[str, Any]:
     return user
+
+
+@app.get('/api/salary-analysis/context')
+def salary_context(user=Depends(current_user)):
+    return salary_analysis.context(user)
+
+
+@app.get('/api/salary-analysis/report')
+def salary_report(start: str, end: str, city: str | None = None, user=Depends(current_user)):
+    return salary_analysis.report(user, start, end, city)
+
+
+@app.get('/api/salary-analysis/permissions')
+def salary_permissions(user=Depends(require_roles('admin'))):
+    return salary_analysis.permissions(user)
+
+
+class SalaryPermissionPayload(BaseModel):
+    city: str | None = None
+
+
+@app.put('/api/salary-analysis/permissions/{user_id}')
+def salary_permission_save(user_id: int, payload: SalaryPermissionPayload, user=Depends(require_roles('admin'))):
+    return salary_analysis.save_permission(user, user_id, payload.city)
 
 
 @app.post("/api/auth/logout")
@@ -836,6 +871,43 @@ def users(user: dict[str, Any] = Depends(require_roles("admin"))) -> list[dict[s
         return [dict(row) for row in rows]
 
 
+@app.get("/api/admin/users/batch-template")
+def download_batch_account_template(
+    user: dict[str, Any] = Depends(require_roles("admin")),
+) -> FileResponse:
+    path = build_account_template()
+    return FileResponse(
+        path,
+        filename=path.name,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    )
+
+
+@app.post("/api/admin/users/batch-import")
+async def import_batch_accounts(
+    request: Request,
+    file: UploadFile = File(...),
+    user: dict[str, Any] = Depends(require_roles("admin")),
+) -> dict[str, Any]:
+    content = await file.read()
+    if not content:
+        raise HTTPException(422, "上传文件不能为空")
+    if len(content) > 10 * 1024 * 1024:
+        raise HTTPException(413, "批量账号模板不能超过10MB")
+    try:
+        return batch_create_accounts(
+            content=content,
+            filename=file.filename or "",
+            operator=user,
+            ip_address=client_ip(request),
+        )
+    except BatchAccountValidationError as exc:
+        raise HTTPException(
+            422,
+            {"message": "模板校验未通过，请根据提示修改后重新上传", "errors": exc.errors},
+        ) from exc
+
+
 @app.post("/api/admin/users")
 def create_user(payload: UserPayload, request: Request, user: dict[str, Any] = Depends(require_roles("admin"))) -> dict[str, Any]:
     if payload.role not in {"admin", "designer", "viewer", "city_uploader", "cutover_auditor"}:
@@ -947,6 +1019,7 @@ def delete_user(
                 raise HTTPException(409, "系统必须至少保留一个启用的管理员账号")
         deleted_username = f"__deleted_{user_id}_{target['username']}"
         conn.execute("DELETE FROM payroll_permissions WHERE user_id=?", (user_id,))
+        conn.execute("DELETE FROM salary_analysis_permissions WHERE user_id=?", (user_id,))
         conn.execute("DELETE FROM ai_configs WHERE user_id=?", (user_id,))
         conn.execute(
             """UPDATE users SET username=?,status='deleted',city=NULL,updated_at=? WHERE id=?""",
@@ -1209,6 +1282,7 @@ def get_feedback_list(
     end_date: str | None = None,
     keyword: str | None = None,
     sort: str = "updated_desc",
+    source: str | None = None,
     user: dict[str, Any] = Depends(current_user),
 ) -> dict[str, Any]:
     return list_feedback(
@@ -1225,6 +1299,7 @@ def get_feedback_list(
         end_date=end_date,
         keyword=keyword,
         sort=sort,
+        source=source,
     )
 
 
@@ -1261,6 +1336,7 @@ def get_feedback_export(
     end_date: str | None = None,
     keyword: str | None = None,
     sort: str = "updated_desc",
+    source: str | None = None,
     user: dict[str, Any] = Depends(current_user),
 ) -> FileResponse:
     path = export_feedback(user, {
@@ -1274,6 +1350,7 @@ def get_feedback_export(
         "end_date": end_date,
         "keyword": keyword,
         "sort": sort,
+        "source": source,
     })
     with connection() as conn:
         audit(conn, user=user, action="feedback.export", object_type="feedback", object_id="filtered",
@@ -1377,6 +1454,11 @@ def put_feedback_options(
         audit(conn, user=user, action="feedback.options", object_type="feedback_config", object_id="options",
               ip_address=client_ip(request), summary="更新一线反馈基础选项")
     return result
+
+
+@app.delete("/api/admin/feedback/mini-bindings/{user_id}")
+def delete_feedback_mini_binding(user_id: int, user: dict[str, Any] = Depends(require_roles("admin"))) -> dict[str, bool]:
+    return revoke_mini_binding(user_id, user)
 
 
 @app.get("/api/notifications")
