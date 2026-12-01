@@ -9,3 +9,4 @@ __pycache__/
 *.pyc
 *.egg-info/
 .DS_Store
+wechat-feedback-mini/project.private.config.json
