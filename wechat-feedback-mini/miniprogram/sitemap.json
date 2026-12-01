@@ -1,0 +1,1 @@
+{"desc":"内部工作小程序，不开放页面索引","rules":[{"action":"disallow","page":"*"}]}

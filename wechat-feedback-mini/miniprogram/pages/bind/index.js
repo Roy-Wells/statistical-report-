@@ -1,0 +1,5 @@
+const api=require('../../utils/api');const config=require('../../config');
+Page({data:{username:'',password:'',newPassword:'',needNew:false,busy:false,dev:config.devLogin},
+ input(e){this.setData({[e.currentTarget.dataset.key]:e.detail.value})},
+ async bind(){if(this.data.busy)return;const {username,password,newPassword,needNew}=this.data;if(!username.trim()||!password){api.toast('请输入网站账号和密码');return}if(needNew&&newPassword.length<8){api.toast('新密码至少8位');return}this.setData({busy:true});try{const data={username:username.trim(),password};if(newPassword)data.new_password=newPassword;let path='/auth/dev-login';if(!config.devLogin){path='/auth/bind';data.code=await api.wxLogin()}const result=await api.request(path,{method:'POST',data,auth:false});await getApp().acceptLogin(result);this.setData({password:'',newPassword:''});wx.switchTab({url:'/pages/create/index'});}catch(e){if(e.status===409&&e.message.includes('密码'))this.setData({needNew:true});api.toast(e.message)}finally{this.setData({busy:false})}}
+});

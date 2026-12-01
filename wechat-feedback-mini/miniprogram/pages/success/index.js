@@ -1,0 +1,1 @@
+Page({data:{id:0,code:''},onLoad(q){this.setData({id:Number(q.id),code:decodeURIComponent(q.code||'')})},detail(){wx.redirectTo({url:'/pages/detail/index?id='+this.data.id})},again(){wx.switchTab({url:'/pages/create/index'})},mine(){wx.switchTab({url:'/pages/mine/index'})}});

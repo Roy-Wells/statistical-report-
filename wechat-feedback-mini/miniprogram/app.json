@@ -1,0 +1,13 @@
+{
+  "pages": ["pages/create/index", "pages/overview/index", "pages/mine/index", "pages/salary/index", "pages/profile/index", "pages/bind/index", "pages/detail/index", "pages/success/index", "pages/notifications/index"],
+  "window": {"navigationBarTitleText": "一线流程意见反馈", "navigationBarBackgroundColor": "#ffffff", "navigationBarTextStyle": "black", "backgroundColor": "#f3f6fa", "backgroundTextStyle": "light"},
+  "tabBar": {"color": "#788a9e", "selectedColor": "#1767df", "backgroundColor": "#ffffff", "borderStyle": "white", "list": [
+    {"pagePath": "pages/overview/index", "text": "反馈总览", "iconPath": "assets/overview.png", "selectedIconPath": "assets/overview-active.png"},
+    {"pagePath": "pages/create/index", "text": "新增反馈", "iconPath": "assets/create.png", "selectedIconPath": "assets/create-active.png"},
+    {"pagePath": "pages/mine/index", "text": "我的反馈", "iconPath": "assets/mine.png", "selectedIconPath": "assets/mine-active.png"},
+    {"pagePath": "pages/salary/index", "text": "薪酬分析", "iconPath": "assets/salary.png", "selectedIconPath": "assets/salary-active.png"},
+    {"pagePath": "pages/profile/index", "text": "个人中心", "iconPath": "assets/profile.png", "selectedIconPath": "assets/profile-active.png"}
+  ]},
+  "style": "v2",
+  "sitemapLocation": "sitemap.json"
+}

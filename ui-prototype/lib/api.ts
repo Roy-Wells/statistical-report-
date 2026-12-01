@@ -16,6 +16,7 @@ export type CurrentUser = {
   payroll_access?: boolean;
   payroll_export?: boolean;
   feedback_access?: boolean;
+  salary_analysis_access?: boolean;
 };
 
 export type PayrollIssue = {

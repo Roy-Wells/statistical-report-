@@ -1,0 +1,9 @@
+{
+  "description": "一线流程意见反馈与装维薪酬分析微信小程序",
+  "miniprogramRoot": "miniprogram/",
+  "compileType": "miniprogram",
+  "appid": "touristappid",
+  "projectname": "field-feedback",
+  "setting": {"urlCheck": false, "es6": true, "enhance": true, "minified": true},
+  "libVersion": "3.6.0"
+}
