@@ -4,6 +4,8 @@ import hashlib
 import json
 import re
 import secrets
+from contextlib import nullcontext
+from io import BytesIO
 from collections import Counter
 from pathlib import Path
 from typing import Any
@@ -32,6 +34,14 @@ STATUS_LABELS = {
 
 
 def _permission(conn: Any, user: dict[str, Any]) -> dict[str, Any]:
+    if user.get("_mini_feedback"):
+        # This marker is only set by the server's scoped mini-program session dependency.
+        row = conn.execute("SELECT city,can_submit FROM feedback_permissions WHERE user_id=?", (user["id"],)).fetchone()
+        city = user.get("city") if user["role"] == "city_uploader" else (row["city"] if row and row["can_submit"] else None)
+        allowed = city in JIANGXI_CITIES and user["role"] in {"admin", "designer", "viewer", "city_uploader"}
+        return {"can_submit": allowed, "can_view": allowed, "can_validate": allowed,
+                "can_export": False, "can_manage": False, "can_delete": False, "can_config": False,
+                "view_all": False, "can_select_city": False, "city": city, "owner_id": user["id"]}
     if user["role"] == "admin":
         return {
             "can_submit": True,
@@ -70,6 +80,23 @@ def _permission(conn: Any, user: dict[str, Any]) -> dict[str, Any]:
             "view_all": True,
             "can_select_city": False,
             "city": user["city"],
+        }
+    if user["role"] == "viewer":
+        row = conn.execute(
+            "SELECT * FROM feedback_permissions WHERE user_id=?", (user["id"],)
+        ).fetchone()
+        bound_city = row["city"] if row else None
+        return {
+            "can_submit": True,
+            "can_view": True,
+            "can_validate": bool(row["can_validate"]) if row else False,
+            "can_export": bool(row["can_export"]) if row else False,
+            "can_manage": False,
+            "can_delete": False,
+            "can_config": False,
+            "view_all": True,
+            "can_select_city": not bool(bound_city),
+            "city": bound_city,
         }
     row = conn.execute(
         "SELECT * FROM feedback_permissions WHERE user_id=?", (user["id"],)
@@ -148,6 +175,8 @@ def context(user: dict[str, Any]) -> dict[str, Any]:
 
 
 def _scope_sql(permission: dict[str, Any], alias: str = "f") -> tuple[str, list[Any]]:
+    if permission.get("owner_id") is not None:
+        return f"{alias}.created_by=?", [permission["owner_id"]]
     if permission["view_all"]:
         return "1=1", []
     if not permission.get("city"):
@@ -172,7 +201,7 @@ def _new_code(conn: Any) -> str:
     date = now_text()[:10].replace("-", "")
     prefix = f"FK-{date}-"
     row = conn.execute(
-        "SELECT code FROM feedback_items WHERE code LIKE ? ORDER BY code DESC LIMIT 1",
+        "SELECT code FROM feedback_items WHERE code LIKE ? ORDER BY CAST(substr(code,13) AS INTEGER) DESC LIMIT 1",
         (prefix + "%",),
     ).fetchone()
     sequence = int(row["code"].rsplit("-", 1)[-1]) + 1 if row else 1
@@ -185,6 +214,7 @@ async def _save_files(
     event_id: int | None,
     files: list[UploadFile],
     user_id: int,
+    written_paths: list[Path] | None = None,
 ) -> list[dict[str, Any]]:
     if len(files) > MAX_FILES:
         raise HTTPException(422, f"每次最多上传{MAX_FILES}个附件")
@@ -203,6 +233,8 @@ async def _save_files(
         digest = hashlib.sha256(content).hexdigest()
         stored = directory / f"{secrets.token_hex(16)}.{extension}"
         stored.write_bytes(content)
+        if written_paths is not None:
+            written_paths.append(stored)
         cursor = conn.execute(
             """INSERT INTO feedback_attachments(
                feedback_id,event_id,original_filename,stored_path,content_type,size_bytes,
@@ -223,6 +255,23 @@ async def _save_files(
     return saved
 
 
+async def _buffer_files(files: list[UploadFile]) -> list[UploadFile]:
+    """Read request files before taking a SQLite write lock."""
+    if len(files) > MAX_FILES:
+        raise HTTPException(422, f"每次最多上传{MAX_FILES}个附件")
+    prepared = []
+    for upload in files:
+        if not upload.filename:
+            continue
+        data = await upload.read(MAX_FILE_BYTES + 1)
+        if len(data) > MAX_FILE_BYTES:
+            raise HTTPException(422, f"附件 {upload.filename} 超过10MB")
+        stream = BytesIO(data)
+        stream._rolled = False
+        prepared.append(UploadFile(stream, filename=upload.filename, headers=upload.headers))
+    return prepared
+
+
 def _notify(conn: Any, user_id: int | None, title: str, body: str, feedback_id: int) -> None:
     if not user_id:
         return
@@ -234,9 +283,14 @@ def _notify(conn: Any, user_id: int | None, title: str, body: str, feedback_id: 
 
 
 async def create_feedback(
-    payload: dict[str, Any], files: list[UploadFile], user: dict[str, Any]
+    payload: dict[str, Any], files: list[UploadFile], user: dict[str, Any], *,
+    db_conn: Any = None, source: str = "web", written_paths: list[Path] | None = None,
 ) -> dict[str, Any]:
-    with connection() as conn:
+    if db_conn is None:
+        files = await _buffer_files(files)
+    with (connection() if db_conn is None else nullcontext(db_conn)) as conn:
+        if db_conn is None:
+            conn.execute("BEGIN IMMEDIATE")
         permission = _permission(conn, user)
         if not permission["can_submit"]:
             raise HTTPException(403, "当前账号没有提交反馈的权限")
@@ -269,8 +323,8 @@ async def create_feedback(
             """INSERT INTO feedback_items(
                code,title,feedback_type,city,county,business_stage,problem_category,
                involved_system,description,impact_scope,impact_description,reproduction_steps,
-               contact_name,contact_phone,status,adoption_status,created_by,created_at,updated_at)
-               VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,'pending_triage','pending',?,?,?)""",
+               contact_name,contact_phone,status,adoption_status,created_by,created_at,updated_at,source)
+               VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,'pending_triage','pending',?,?,?,?)""",
             (
                 code,
                 title,
@@ -289,6 +343,7 @@ async def create_feedback(
                 user["id"],
                 now,
                 now,
+                source,
             ),
         )
         feedback_id = cursor.lastrowid
@@ -297,7 +352,7 @@ async def create_feedback(
                VALUES(?,'submitted','pending_triage','提交一线流程意见反馈',?,?)""",
             (feedback_id, user["id"], now),
         )
-        attachments = await _save_files(conn, feedback_id, event.lastrowid, files, user["id"])
+        attachments = await _save_files(conn, feedback_id, event.lastrowid, files, user["id"], written_paths)
         for admin in conn.execute("SELECT id FROM users WHERE role='admin' AND status='active'"):
             _notify(conn, admin["id"], "收到新的一线反馈", f"{code} {title}", feedback_id)
         return {"id": feedback_id, "code": code, "status": "pending_triage", "attachments": attachments}
@@ -308,7 +363,7 @@ def list_feedback(
     business_stage: str | None = None, problem_category: str | None = None,
     status: str | None = None, feedback_type: str | None = None, assignee_id: int | None = None,
     start_date: str | None = None, end_date: str | None = None, keyword: str | None = None,
-    sort: str = "updated_desc",
+    sort: str = "updated_desc", source: str | None = None,
 ) -> dict[str, Any]:
     with connection() as conn:
         permission = _permission(conn, user)
@@ -324,6 +379,7 @@ def list_feedback(
             (status, "f.status=?"),
             (feedback_type, "f.feedback_type=?"),
             (assignee_id, "f.assignee_id=?"),
+            (source, "f.source=?"),
         ]
         for value, sql in filters:
             if value not in (None, ""):
@@ -333,8 +389,8 @@ def list_feedback(
         if end_date:
             where.append("substr(f.created_at,1,10)<=?"); params.append(end_date)
         if keyword:
-            where.append("(f.code LIKE ? OR f.title LIKE ? OR f.description LIKE ?)")
-            like = f"%{keyword.strip()}%"; params.extend([like, like, like])
+            where.append("(f.code LIKE ? OR f.title LIKE ? OR f.description LIKE ? OR f.business_stage LIKE ?)")
+            like = f"%{keyword.strip()}%"; params.extend([like, like, like, like])
         where_sql = " AND ".join(where)
         total = conn.execute(f"SELECT COUNT(*) FROM feedback_items f WHERE {where_sql}", params).fetchone()[0]
         order = {
@@ -470,10 +526,12 @@ def detail(item_id: int, user: dict[str, Any]) -> dict[str, Any]:
         }
 
 
-async def supplement(item_id: int, note: str, files: list[UploadFile], user: dict[str, Any]) -> dict[str, Any]:
+async def supplement(item_id: int, note: str, files: list[UploadFile], user: dict[str, Any], *, db_conn: Any = None, written_paths: list[Path] | None = None) -> dict[str, Any]:
     if not note.strip() and not files:
         raise HTTPException(422, "请填写补充说明或上传附件")
-    with connection() as conn:
+    if db_conn is None:
+        files = await _buffer_files(files)
+    with (connection() if db_conn is None else nullcontext(db_conn)) as conn:
         row, permission = _get_item(conn, item_id, user)
         if not permission["can_manage"] and row["created_by"] != user["id"]:
             raise HTTPException(403, "只能补充自己账号提交的反馈")
@@ -482,17 +540,17 @@ async def supplement(item_id: int, note: str, files: list[UploadFile], user: dic
                VALUES(?,'supplement',?,?,?,?,?)""",
             (item_id, row["status"], row["status"], note.strip() or "补充附件", user["id"], now_text()),
         )
-        saved = await _save_files(conn, item_id, event.lastrowid, files, user["id"])
+        saved = await _save_files(conn, item_id, event.lastrowid, files, user["id"], written_paths)
         conn.execute("UPDATE feedback_items SET updated_at=? WHERE id=?", (now_text(), item_id))
         _notify(conn, row["assignee_id"], "反馈收到补充材料", f"{row['code']} {row['title']}", item_id)
         return {"success": True, "attachments": saved}
 
 
-def action(item_id: int, payload: dict[str, Any], user: dict[str, Any]) -> dict[str, Any]:
+def action(item_id: int, payload: dict[str, Any], user: dict[str, Any], *, db_conn: Any = None) -> dict[str, Any]:
     action_name = str(payload.get("action", ""))
     note = str(payload.get("note", "")).strip()
-    next_action = str(payload.get("next_action", "")).strip() or None
-    with connection() as conn:
+    next_action = str(payload.get("next_action") or "").strip() or None
+    with (connection() if db_conn is None else nullcontext(db_conn)) as conn:
         row, permission = _get_item(conn, item_id, user)
         old = row["status"]
         validation_actions = {"validate_pass", "validate_fail"}
@@ -583,7 +641,7 @@ def action(item_id: int, payload: dict[str, Any], user: dict[str, Any]) -> dict[
         )
         if action_name == "triage":
             _notify(conn, updates.get("assignee_id"), "收到一线反馈处理任务", f"{row['code']} {row['title']}", item_id)
-        if action_name in {"complete", "not_adopt", "defer"}:
+        if action_name not in validation_actions:
             _notify(conn, row["created_by"], "一线反馈状态已更新", f"{row['code']} {STATUS_LABELS.get(new_status, new_status)}", item_id)
         if action_name in validation_actions:
             _notify(conn, row["assignee_id"], "地市已完成结果验证", f"{row['code']} {STATUS_LABELS.get(new_status, new_status)}", item_id)
@@ -609,7 +667,7 @@ def export_feedback(user: dict[str, Any], filters: dict[str, Any]) -> Path:
     for page in range(2, (result["total"] + 99) // 100 + 1):
         items.extend(list_feedback(user, page=page, page_size=100, **filters)["items"])
     workbook = Workbook(); sheet = workbook.active; sheet.title = "一线反馈"
-    headers = ["编号", "标题", "反馈类型", "地市", "区县", "业务环节", "问题类别", "状态", "责任人", "提交人", "提交时间", "最近进展"]
+    headers = ["编号", "标题", "反馈类型", "地市", "区县", "业务环节", "问题类别", "状态", "责任人", "提交人", "提交时间", "最近进展", "来源"]
     sheet.append(headers)
     for cell in sheet[1]:
         cell.font = Font(bold=True, color="FFFFFF"); cell.fill = PatternFill("solid", fgColor="2475E9")
@@ -618,7 +676,7 @@ def export_feedback(user: dict[str, Any], filters: dict[str, Any]) -> Path:
             item["code"], item["title"], "问题反馈" if item["feedback_type"] == "problem" else "优化建议",
             item["city"], item.get("county") or "", item["business_stage"], item["problem_category"],
             STATUS_LABELS.get(item["status"], item["status"]), item.get("assignee_name") or "待分派",
-            item.get("creator_name") or "", item["created_at"], item.get("latest_progress") or "",
+            item.get("creator_name") or "", item["created_at"], item.get("latest_progress") or "", "微信小程序" if item.get("source") == "mini_program" else "网页",
         ])
     for column in sheet.columns:
         sheet.column_dimensions[column[0].column_letter].width = min(max(len(str(c.value or "")) for c in column) + 2, 40)
@@ -649,10 +707,11 @@ def admin_config(user: dict[str, Any]) -> dict[str, Any]:
     with connection() as conn:
         users = rows_to_dicts(conn.execute(
             """SELECT u.id,u.username,u.display_name,u.role,u.city,d.name department_name,
-               p.city permission_city,p.can_submit,p.can_view,p.can_validate,p.can_export
+               p.city permission_city,p.can_submit,p.can_view,p.can_validate,p.can_export,
+               EXISTS(SELECT 1 FROM feedback_mini_bindings b WHERE b.user_id=u.id) mini_bound
                FROM users u JOIN departments d ON d.id=u.department_id
                LEFT JOIN feedback_permissions p ON p.user_id=u.id
-               WHERE u.status='active' AND u.role NOT IN ('admin','cutover_auditor') ORDER BY u.id"""
+               WHERE u.status='active' AND u.role!='cutover_auditor' ORDER BY u.id"""
         ).fetchall())
         return {"options": _option_map(conn), "users": users, "cities": JIANGXI_CITIES}
 
@@ -662,7 +721,7 @@ def save_permission(payload: dict[str, Any], user: dict[str, Any]) -> dict[str, 
     user_id = int(payload.get("user_id") or 0); city = payload.get("city")
     with connection() as conn:
         target = conn.execute("SELECT role,status FROM users WHERE id=?", (user_id,)).fetchone()
-        if not target or target["status"] != "active" or target["role"] in {"admin", "cutover_auditor"}:
+        if not target or target["status"] != "active" or target["role"] == "cutover_auditor":
             raise HTTPException(422, "该账号不能配置一线反馈权限")
         if target["role"] != "city_uploader" and city not in JIANGXI_CITIES:
             raise HTTPException(422, "普通账号授权时必须指定地市")
