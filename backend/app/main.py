@@ -2,16 +2,19 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import httpx
-from fastapi import BackgroundTasks, Depends, FastAPI, File, Form, HTTPException, Request, UploadFile
+from fastapi import APIRouter, BackgroundTasks, Depends, FastAPI, File, Form, HTTPException, Query, Request, Response, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
-from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from starlette.concurrency import run_in_threadpool
 from pydantic import BaseModel, Field
+from starlette.routing import Match
 
 from .account_batch_service import (
     BatchAccountValidationError,
@@ -23,16 +26,23 @@ from .dataset_service import (
     export_table,
     distinct_values,
     get_table_detail,
+    has_bound_table_access,
     import_upload,
     inspect_upload,
     list_tables,
     query_rows,
+    table_data,
+    verify_table_scope,
 )
-from .db import audit, connection, init_database, now_text
+from .db import attach_work_order_registry, audit, connection, init_database, now_text
 from .cutover_service import extract_cutover_document
-from .formula_engine import FUNCTIONS, DISPLAY_FORMATS, validate_formula
+from .formula_engine import FUNCTIONS, DISPLAY_FORMATS, quote_identifier, validate_formula
 from .feedback_mini import router as feedback_mini_router, revoke_binding as revoke_mini_binding
-from . import salary_analysis
+from . import (
+    account_change_audit, account_change_jobs, auth_sessions, data_access, db,
+    mfa, salary_analysis, work_order_audit, work_order_jobs,
+)
+from .data_scope import full_table_ids, scope_for_department, validate_scope
 from .feedback_service import (
     action as feedback_action,
     admin_config as feedback_admin_config,
@@ -74,13 +84,14 @@ from .report_service import (
     publish_report,
     query_report,
     save_report,
+    verify_report_scope,
 )
 from .security import (
-    create_access_token,
-    decode_access_token,
     decrypt_secret,
     encrypt_secret,
     hash_password,
+    production,
+    validate_security_config,
     verify_password,
 )
 from .settlement_service import (
@@ -98,6 +109,9 @@ app = FastAPI(
     title="指标分析与快速报表平台 API",
     description="本地开发版接口服务，所有权限、导入、公式和报表查询均由服务端校验。",
     version="0.1.0",
+    docs_url=None if production() else "/docs",
+    redoc_url=None if production() else "/redoc",
+    openapi_url=None if production() else "/openapi.json",
 )
 app.include_router(feedback_mini_router)
 app.add_middleware(
@@ -106,20 +120,30 @@ app.add_middleware(
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
+    expose_headers=["X-Request-ID", "Retry-After", "Content-Disposition"],
 )
-security = HTTPBearer(auto_error=False)
+protected = APIRouter(route_class=data_access.AccessRoute)
 
 
 @app.middleware("http")
 async def isolate_cutover_auditor(request: Request, call_next):
     """Cutover auditors may only use cutover, personal AI and account endpoints."""
     if request.method != "OPTIONS" and request.url.path.startswith("/api/"):
-        authorization = request.headers.get("authorization", "")
-        if authorization.lower().startswith("bearer "):
-            user_id = decode_access_token(authorization.split(" ", 1)[1])
-            if user_id:
+        token, channel = auth_sessions.credentials(request)
+        if token:
+            if channel == "browser" and request.method not in auth_sessions.SAFE_METHODS:
+                try:
+                    auth_sessions.require_browser_origin(request)
+                except HTTPException as exc:
+                    return JSONResponse(status_code=exc.status_code, content={"detail": exc.detail})
+
+            def session_lookup():
                 with connection() as conn:
-                    row = conn.execute("SELECT role FROM users WHERE id=? AND status='active'", (user_id,)).fetchone()
+                    return auth_sessions.lookup(conn, token, channel)
+
+            row = await run_in_threadpool(session_lookup)
+            request.state.web_session = row
+            if row and row["status"] == "active":
                 allowed = (
                     request.url.path.startswith("/api/cutover/")
                     or request.url.path.startswith("/api/ai/cutover-")
@@ -127,19 +151,45 @@ async def isolate_cutover_auditor(request: Request, call_next):
                     or request.url.path.startswith("/api/auth/")
                     or request.url.path == "/api/health"
                 )
-                if row and row["role"] == "cutover_auditor" and not allowed:
+                if row["role"] == "cutover_auditor" and not allowed and not any(
+                    route.matches(request.scope)[0] == Match.FULL for route in protected.routes
+                ):
                     return JSONResponse(status_code=403, content={"detail": "割接审核员只能访问智能割接稽核模块"})
     return await call_next(request)
 
 
 @app.on_event("startup")
 def startup() -> None:
+    validate_security_config()
+    full_table_ids()
     init_database()
+    auth_sessions.rotate_stored_secrets()
+    work_order_audit.initialize()
+    account_change_audit.initialize()
+    data_access.initialize()
+    workers=getattr(app.state,"work_order_workers",{})
+    workers[db.DB_PATH]=work_order_jobs.ImportWorker(db.DB_PATH)
+    app.state.work_order_workers=workers
+    account_workers = getattr(app.state, "account_change_workers", {})
+    account_workers[db.DB_PATH] = account_change_jobs.Worker(db.DB_PATH)
+    app.state.account_change_workers = account_workers
+
+
+@app.on_event("shutdown")
+def stop_work_order_worker() -> None:
+    account_worker = app.state.account_change_workers.pop(db.DB_PATH, None)
+    if account_worker:
+        account_worker.close()
+    worker=app.state.work_order_workers.pop(db.DB_PATH,None)
+    if worker:
+        worker.close()
 
 
 class LoginPayload(BaseModel):
-    username: str
-    password: str
+    username: str = Field(min_length=1, max_length=100)
+    password: str = Field(min_length=1, max_length=256)
+    browser_session: bool = False
+    otp: str | None = Field(default=None, max_length=24)
 
 
 class PasswordChangePayload(BaseModel):
@@ -222,6 +272,8 @@ class TablePermissionPayload(BaseModel):
     cities: list[str] = []
     county_field: str | None = None
     counties: list[str] = []
+    full_table: bool = False
+    bound_city: bool = False
 
 
 class ReportPermissionPayload(BaseModel):
@@ -293,17 +345,17 @@ def public_user(row: Any) -> dict[str, Any]:
         "payroll_export": bool(row["payroll_export"]) if "payroll_export" in row.keys() else row["role"] in {"admin", "city_uploader"},
         "feedback_access": bool(row["feedback_access"]) if "feedback_access" in row.keys() else row["role"] in {"admin", "designer", "viewer", "city_uploader"},
         "salary_analysis_access": row["role"] == "admin" or (row["role"] == "city_uploader" and row["city"] in JIANGXI_CITIES) or (row["role"] in {"viewer", "designer"} and "salary_analysis_access" in row.keys() and bool(row["salary_analysis_access"])),
+        "work_order_audit_access": row["role"] == "admin" or (row["role"] == "city_uploader" and row["city"] in JIANGXI_CITIES),
         "status": row["status"],
         "must_change_password": bool(row["must_change_password"]),
     }
 
 
-def current_user(credentials: HTTPAuthorizationCredentials | None = Depends(security)) -> dict[str, Any]:
-    if not credentials:
-        raise HTTPException(401, "请先登录")
-    user_id = decode_access_token(credentials.credentials)
-    if not user_id:
+def current_user(request: Request) -> dict[str, Any]:
+    session = getattr(request.state, "web_session", None)
+    if not session:
         raise HTTPException(401, "登录已失效，请重新登录")
+    user_id = session["id"]
     with connection() as conn:
         row = conn.execute("""SELECT u.*,d.name department_name,
           EXISTS(SELECT 1 FROM payroll_permissions pp WHERE pp.user_id=u.id AND pp.can_view=1) payroll_access,
@@ -311,9 +363,18 @@ def current_user(credentials: HTTPAuthorizationCredentials | None = Depends(secu
           (u.role IN ('admin','designer','viewer','city_uploader') OR EXISTS(SELECT 1 FROM feedback_permissions fp WHERE fp.user_id=u.id AND fp.can_view=1)) feedback_access,
           EXISTS(SELECT 1 FROM salary_analysis_permissions sp WHERE sp.user_id=u.id) salary_analysis_access
           FROM users u JOIN departments d ON d.id=u.department_id WHERE u.id=?""", (user_id,)).fetchone()
-        if not row or row["status"] != "active":
+        if not row:
             raise HTTPException(401, "账号不存在或已停用")
-        return public_user(row)
+        user = public_user(row)
+        if row["status"] != "active" or not auth_sessions.live(conn, session["token_hash"], user_id):
+            data_access.bind(user, reserve=False)
+            raise HTTPException(401, "账号不存在或已停用")
+        user["work_order_audit_access"] = work_order_audit.can_access(conn, user)
+        user["account_change_audit_access"] = account_change_audit.can_access(conn, user)
+        user["bound_data_access"] = has_bound_table_access(conn, user)
+    data_access.bind(user)
+    data_access.bind_session(session["token_hash"])
+    return user
 
 
 def require_roles(*roles: str):
@@ -335,7 +396,11 @@ def health() -> dict[str, str]:
 
 
 @app.post("/api/auth/login")
-def login(payload: LoginPayload, request: Request) -> dict[str, Any]:
+def login(payload: LoginPayload, request: Request, response: Response) -> dict[str, Any]:
+    if payload.browser_session:
+        auth_sessions.require_browser_origin(request)
+    subject = auth_sessions.start_login(request, payload.username)
+    factor_error: HTTPException | None = None
     with connection() as conn:
         row = conn.execute("""SELECT u.*,d.name department_name,
           EXISTS(SELECT 1 FROM payroll_permissions pp WHERE pp.user_id=u.id AND pp.can_view=1) payroll_access,
@@ -343,17 +408,297 @@ def login(payload: LoginPayload, request: Request) -> dict[str, Any]:
           (u.role IN ('admin','designer','viewer','city_uploader') OR EXISTS(SELECT 1 FROM feedback_permissions fp WHERE fp.user_id=u.id AND fp.can_view=1)) feedback_access,
           EXISTS(SELECT 1 FROM salary_analysis_permissions sp WHERE sp.user_id=u.id) salary_analysis_access
           FROM users u JOIN departments d ON d.id=u.department_id WHERE u.username=?""", (payload.username.strip(),)).fetchone()
-        success = bool(row and row["status"] == "active" and verify_password(payload.password, row["password_hash"]))
-        audit(conn, user=public_user(row) if row else None, action="auth.login", object_type="user", object_id=row["id"] if row else payload.username, result="success" if success else "failure", ip_address=client_ip(request), summary="账号登录")
-        if not success:
-            raise HTTPException(401, "账号或密码错误，或账号已停用")
-        user = public_user(row)
-        return {"access_token": create_access_token(row["id"]), "token_type": "bearer", "user": user}
+        success = auth_sessions.verifies(row, payload.password)
+        if success:
+            conn.execute("BEGIN IMMEDIATE")
+            current = conn.execute("SELECT password_hash,role,status,department_id,city FROM users WHERE id=?",
+                                   (row["id"],)).fetchone()
+            success = current is not None and all(current[field] == row[field] for field in current.keys())
+            if success and row["role"] == "admin":
+                try:
+                    mfa.verify(conn, row["id"], payload.otp)
+                except HTTPException as exc:
+                    factor_error = exc
+                    success = False
+        audit(conn, user=public_user(row) if row else None, action="auth.login", object_type="user",
+              object_id=row["id"] if row else None, result="success" if success else "failure",
+              ip_address=client_ip(request), summary="账号登录")
+        if success:
+            auth_sessions.reset_account_budget(conn, subject)
+            user = public_user(row)
+            user["work_order_audit_access"] = work_order_audit.can_access(conn, user)
+            user["account_change_audit_access"] = account_change_audit.can_access(conn, user)
+            user["bound_data_access"] = has_bound_table_access(conn, user)
+            prior = getattr(request.state, "web_session", None)
+            if prior is not None and payload.browser_session:
+                conn.execute("DELETE FROM web_sessions WHERE token_hash=?", (prior["token_hash"],))
+            token = auth_sessions.issue(conn, row["id"], "browser" if payload.browser_session else "api")
+    if factor_error:
+        raise factor_error
+    if not success:
+        raise HTTPException(401, "账号或密码错误，或账号已停用")
+    response.headers["Cache-Control"] = "no-store"
+    if payload.browser_session:
+        auth_sessions.set_browser_cookie(response, token)
+        return {"user": user}
+    return {"access_token": token, "token_type": "bearer", "user": user}
 
 
 @app.get("/api/auth/me")
 def me(user: dict[str, Any] = Depends(current_user)) -> dict[str, Any]:
     return user
+
+
+class MfaSetupPayload(BaseModel):
+    password: str = Field(min_length=1, max_length=256)
+    otp: str | None = Field(default=None, max_length=24)
+
+
+class MfaConfirmPayload(BaseModel):
+    code: str = Field(pattern=r"^[0-9]{6}$")
+
+
+@app.get("/api/auth/mfa")
+def mfa_status(user=Depends(require_roles("admin"))):
+    with connection() as conn:
+        return {"enabled": mfa.enabled(conn, user["id"])}
+
+
+@app.post("/api/auth/mfa/setup")
+def mfa_setup(payload: MfaSetupPayload, request: Request, response: Response,
+              user=Depends(require_roles("admin"))):
+    subject = auth_sessions.start_login(request, user["username"])
+    token_hash = request.state.web_session["token_hash"]
+    with connection() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute("SELECT password_hash,status,must_change_password FROM users WHERE id=?", (user["id"],)).fetchone()
+        if not auth_sessions.live(conn, token_hash, user["id"]) or not auth_sessions.verifies(row, payload.password):
+            raise HTTPException(422, "当前密码不正确或会话已失效")
+        if row["must_change_password"]:
+            raise HTTPException(409, "修改初始密码后再绑定验证器")
+        secret = mfa.begin(conn, user["id"], token_hash, payload.otp)
+        auth_sessions.reset_account_budget(conn, subject)
+    response.headers["Cache-Control"] = "no-store"
+    return {"secret": secret}
+
+
+@app.post("/api/auth/mfa/confirm")
+def mfa_confirm(payload: MfaConfirmPayload, request: Request, response: Response,
+                user=Depends(require_roles("admin"))):
+    subject = auth_sessions.start_login(request, user["username"])
+    token_hash = request.state.web_session["token_hash"]
+    with connection() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        if not auth_sessions.live(conn, token_hash, user["id"]):
+            raise HTTPException(401, "会话已失效，请重新登录")
+        codes = mfa.confirm(conn, user["id"], token_hash, payload.code)
+        auth_sessions.reset_account_budget(conn, subject)
+        audit(conn, user=user, action="auth.mfa.bind", object_type="user", object_id=user["id"],
+              ip_address=client_ip(request), summary="绑定管理员验证器并撤销其他会话")
+    response.headers["Cache-Control"] = "no-store"
+    return {"recovery_codes": codes}
+
+
+@protected.get("/api/work-order-audit/context")
+def work_audit_context(user=Depends(current_user)):
+    return work_order_audit.context(user)
+
+
+@protected.get("/api/work-order-audit/summary")
+def work_audit_summary(month: str, city: str = "", user=Depends(current_user)):
+    return work_order_audit.summary(user, month, city)
+
+
+@protected.get("/api/work-order-audit/export")
+def work_audit_export(month: str, request: Request, city: str = "", county: str = "",
+                      user=Depends(current_user)) -> FileResponse:
+    path, filename = work_order_audit.export_workbook(user, month, client_ip(request), city, county)
+    return data_access.download(path, filename, lambda: work_order_audit.verify_export_scope(user))
+
+
+@protected.get("/api/work-order-audit/hits")
+def work_audit_hits(month: str, city: str, rule: str, county: str = "",
+                    page: int = Query(1, ge=1), size: int = Query(10, ge=1, le=100),
+                    user=Depends(current_user)):
+    return work_order_audit.hits(user, month, city, county, rule, page, size)
+
+
+@protected.get("/api/work-order-audit/school/summary")
+def work_audit_school_summary(month: str, city: str = "", county: str = "", user=Depends(current_user)):
+    return work_order_audit.school_summary(user,month,city,county)
+
+
+@protected.get("/api/work-order-audit/school/details")
+def work_audit_school_details(month: str, city: str, county: str = "", school: str = "", page: int = Query(1, ge=1),
+                              size: int = Query(10, ge=1, le=100), user=Depends(current_user)):
+    return work_order_audit.school_details(user,month,city,county,page,size,school)
+
+
+@protected.get("/api/work-order-audit/staff/summary")
+def work_audit_staff_summary(month: str, city: str = "", user=Depends(current_user)):
+    return work_order_audit.staff_summary(user,month,city)
+
+
+@protected.get("/api/work-order-audit/staff/rank")
+def work_audit_staff_rank(month: str, city: str = "", county: str = "", page: int = Query(1, ge=1),
+                         size: int = Query(10, ge=1, le=100), user=Depends(current_user)):
+    return work_order_audit.staff_rank(user,month,city,county,page,size)
+
+
+@protected.get("/api/work-order-audit/hits/{hit_id}")
+def work_audit_detail(hit_id: int, page: int = Query(1, ge=1), size: int = Query(10, ge=1, le=100),
+                      user=Depends(current_user)):
+    return work_order_audit.detail(user, hit_id, page, size)
+
+
+@protected.get("/api/work-order-audit/quality")
+def work_audit_quality(month: str, city: str = "", county: str = "", unassigned: bool = False,
+                       page: int = Query(1, ge=1), size: int = Query(10, ge=1, le=100),
+                       user=Depends(current_user)):
+    return work_order_audit.quality(user, month, city, county, page, size, unassigned)
+
+
+@app.get("/api/work-order-audit/imports")
+def work_audit_imports(user=Depends(require_roles("admin"))):
+    return work_order_audit.imports(user)
+
+
+@app.post("/api/work-order-audit/imports")
+def work_audit_import(request: Request, file: UploadFile = File(...), complete_start: str = Form(""),
+                      complete_end: str = Form(""), user=Depends(require_roles("admin"))):
+    return work_order_audit.import_excel(file.file, file.filename or "",user,complete_start,complete_end,
+                                         client_ip(request))
+
+
+@app.get("/api/work-order-audit/import-jobs")
+def work_audit_import_jobs(user=Depends(require_roles("admin"))):
+    return work_order_jobs.list_jobs()
+
+
+@app.post("/api/work-order-audit/import-jobs",status_code=202)
+def work_audit_enqueue(request: Request, file: UploadFile = File(...), complete_start: str = Form(""),
+                       complete_end: str = Form(""), user=Depends(require_roles("admin"))):
+    return work_order_jobs.enqueue(file.file,file.filename or "",user,complete_start,complete_end,client_ip(request))
+
+
+class AccountChangeCombination(BaseModel):
+    change_id: int = Field(gt=0)
+    before_id: int = Field(gt=0)
+    after_id: int = Field(gt=0)
+    start: str
+    end: str
+
+
+class AccountChangeExport(BaseModel):
+    result_id: int = Field(gt=0)
+    kind: Literal["summary", "hits", "room", "quality"] = "summary"
+    city: str = Field(default="", max_length=40)
+    county: str = Field(default="", max_length=40)
+    metric: str = Field(default="abnormal", max_length=24)
+    keyword: str = Field(default="", max_length=90)
+
+
+class AccountChangeReview(BaseModel):
+    decision: Literal["same", "changed"]
+    reason: str = Field(min_length=1, max_length=400)
+
+
+@protected.get("/api/account-change-audit/context")
+def account_change_context(user=Depends(current_user)):
+    return account_change_audit.context(user)
+
+
+@protected.post("/api/account-change-audit/imports",status_code=202)
+def account_change_import(request: Request, file: UploadFile=File(...), kind: str=Form(...),
+                          month: str=Form(""), snapshot: str=Form(""), before_date: str=Form(""),
+                          after_date: str=Form(""), user=Depends(require_roles("admin"))):
+    params = account_change_audit.input_parameters(kind, month, snapshot, before_date, after_date)
+    return account_change_jobs.upload(file.file,file.filename or "",params,user,client_ip(request))
+
+
+@protected.post("/api/account-change-audit/find")
+def account_change_find(payload: AccountChangeCombination,user=Depends(require_roles("admin"))):
+    account_change_audit.user_scope(user)
+    result = account_change_audit.find_result(payload.model_dump())
+    data_access.returned(int(result["result"] is not None))
+    return result
+
+
+@protected.post("/api/account-change-audit/runs",status_code=202)
+def account_change_run(payload: AccountChangeCombination,request: Request,user=Depends(require_roles("admin"))):
+    return account_change_jobs.run(payload.model_dump(),user,client_ip(request))
+
+
+@protected.get("/api/account-change-audit/jobs")
+def account_change_job_list(user=Depends(current_user)):
+    account_change_audit.user_scope(user)
+    jobs = account_change_jobs.list_jobs(user)
+    data_access.returned(len(jobs))
+    return jobs
+
+
+@protected.get("/api/account-change-audit/results")
+def account_change_history(month: str="",page: int=Query(1,ge=1,le=10000),size: int=Query(20,ge=1,le=100),
+                           user=Depends(current_user)):
+    return account_change_audit.history(user,page,size,month)
+
+
+@protected.get("/api/account-change-audit/results/{result_id}/summary")
+def account_change_summary(result_id: int,city: str="",county: str="",user=Depends(current_user)):
+    return account_change_audit.summary(user,result_id,city,county)
+
+
+@protected.get("/api/account-change-audit/results/{result_id}/hits")
+def account_change_hits(result_id: int,metric: str="abnormal",city: str="",county: str="",
+                        keyword: str=Query("",max_length=90),page: int=Query(1,ge=1,le=10000),
+                        size: int=Query(10,ge=1,le=100),user=Depends(current_user)):
+    return account_change_audit.listing(user,result_id,metric,city,county,keyword,page,size)
+
+
+@protected.get("/api/account-change-audit/results/{result_id}/hits/{row_id}")
+def account_change_detail(result_id: int,row_id: int,city: str="",county: str="",
+                          page: int=Query(1,ge=1,le=10000),size: int=Query(10,ge=1,le=100),
+                          order_page: int=Query(1,ge=1,le=10000),user=Depends(current_user)):
+    return account_change_audit.detail(user,result_id,row_id,city,county,page,size,order_page)
+
+
+@protected.get("/api/account-change-audit/results/{result_id}/quality")
+def account_change_quality(result_id: int,kind: Literal["room","quality"]="quality",
+                           page: int=Query(1,ge=1,le=10000),size: int=Query(10,ge=1,le=100),
+                           user=Depends(require_roles("admin"))):
+    return account_change_audit.quality(user,result_id,kind,page,size)
+
+
+@protected.post("/api/account-change-audit/results/{result_id}/review/{row_id}")
+def account_change_review(result_id: int,row_id: int,payload: AccountChangeReview,
+                          request: Request,user=Depends(require_roles("admin"))):
+    reason = payload.reason.strip()
+    if not reason:
+        raise HTTPException(422,"请填写核实依据")
+    account_change_audit.review(user,result_id,row_id,payload.decision,reason)
+    with connection() as conn:
+        audit(conn,user=user,action="account_change.review",object_type="account_change_result",
+              object_id=result_id,ip_address=client_ip(request),summary=f"核实机房记录 {row_id}")
+    return {"success":True}
+
+
+@protected.post("/api/account-change-audit/results/{result_id}/archive")
+def account_change_archive(result_id: int,request: Request,user=Depends(require_roles("admin"))):
+    account_change_audit.archive(user,result_id)
+    with connection() as conn:
+        audit(conn,user=user,action="account_change.archive",object_type="account_change_result",
+              object_id=result_id,ip_address=client_ip(request),summary="归档账号变动异常稽核结果")
+    return {"success":True}
+
+
+@protected.post("/api/account-change-audit/exports",status_code=202)
+def account_change_export_enqueue(payload: AccountChangeExport,request: Request,user=Depends(current_user)):
+    return account_change_jobs.request_export(payload.model_dump(),user,client_ip(request))
+
+
+@protected.get("/api/account-change-audit/exports/{job_id}/download")
+def account_change_export(job_id: int,user=Depends(current_user)):
+    return account_change_jobs.deliver(job_id,user)
 
 
 @app.get('/api/salary-analysis/context')
@@ -381,9 +726,11 @@ def salary_permission_save(user_id: int, payload: SalaryPermissionPayload, user=
 
 
 @app.post("/api/auth/logout")
-def logout(request: Request, user: dict[str, Any] = Depends(current_user)) -> dict[str, bool]:
+def logout(request: Request, response: Response, user: dict[str, Any] = Depends(current_user)) -> dict[str, bool]:
     with connection() as conn:
+        conn.execute("DELETE FROM web_sessions WHERE token_hash=?", (request.state.web_session["token_hash"],))
         audit(conn, user=user, action="auth.logout", object_type="user", object_id=user["id"], ip_address=client_ip(request), summary="退出登录")
+    auth_sessions.clear_browser_cookie(response)
     return {"success": True}
 
 
@@ -391,6 +738,7 @@ def logout(request: Request, user: dict[str, Any] = Depends(current_user)) -> di
 def change_password(
     payload: PasswordChangePayload,
     request: Request,
+    response: Response,
     user: dict[str, Any] = Depends(current_user),
 ) -> dict[str, bool]:
     with connection() as conn:
@@ -402,10 +750,13 @@ def change_password(
             raise HTTPException(422, "当前密码不正确")
         if verify_password(payload.new_password, row["password_hash"]):
             raise HTTPException(422, "新密码不能与当前密码相同")
-        conn.execute(
-            "UPDATE users SET password_hash=?,must_change_password=0,updated_at=? WHERE id=?",
-            (hash_password(payload.new_password), now_text(), user["id"]),
+        updated = conn.execute(
+            """UPDATE users SET password_hash=?,must_change_password=0,updated_at=?
+               WHERE id=? AND status='active' AND password_hash=?""",
+            (hash_password(payload.new_password), now_text(), user["id"], row["password_hash"]),
         )
+        if not updated.rowcount:
+            raise HTTPException(409, "账号状态或密码已变化，请重新登录")
         audit(
             conn,
             user=user,
@@ -415,6 +766,7 @@ def change_password(
             ip_address=client_ip(request),
             summary="用户在个人中心重置登录密码",
         )
+    auth_sessions.clear_browser_cookie(response)
     return {"success": True}
 
 
@@ -428,12 +780,12 @@ def datasets(user: dict[str, Any] = Depends(current_user)) -> list[dict[str, Any
     return list_tables(user)
 
 
-@app.get("/api/datasets/{table_id}")
+@protected.get("/api/datasets/{table_id}")
 def dataset_detail(table_id: int, user: dict[str, Any] = Depends(current_user)) -> dict[str, Any]:
     return get_table_detail(table_id, user)
 
 
-@app.get("/api/datasets/{table_id}/rows")
+@protected.get("/api/datasets/{table_id}/rows")
 def dataset_rows(
     table_id: int,
     page: int = 1,
@@ -451,17 +803,17 @@ def dataset_rows(
     return query_rows(table_id, user, page=page, page_size=page_size, search=search, sort_by=sort_by, sort_dir=sort_dir, filters=parsed_filters)
 
 
-@app.get("/api/datasets/{table_id}/export")
+@protected.get("/api/datasets/{table_id}/export")
 def dataset_export(table_id: int, search: str = "", filters: str = "{}", user: dict[str, Any] = Depends(current_user)) -> FileResponse:
     try:
         parsed_filters = json.loads(filters)
     except json.JSONDecodeError as exc:
         raise HTTPException(422, "筛选条件格式错误") from exc
-    path = export_table(table_id, user, search, parsed_filters)
-    return FileResponse(path, filename=path.name, media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+    path, filename = export_table(table_id, user, search, parsed_filters)
+    return data_access.download(path, filename, lambda: verify_table_scope(table_id, user))
 
 
-@app.get("/api/datasets/{table_id}/values")
+@protected.get("/api/datasets/{table_id}/values")
 def dataset_values(
     table_id: int,
     field: str,
@@ -554,35 +906,47 @@ def relations(user: dict[str, Any] = Depends(current_user)) -> list[dict[str, An
         return [dict(row) for row in rows]
 
 
-def relation_test(conn, payload: RelationPayload) -> dict[str, Any]:
-    main_table = conn.execute("SELECT * FROM data_tables WHERE id=?", (payload.main_table_id,)).fetchone()
-    related_table = conn.execute("SELECT * FROM data_tables WHERE id=?", (payload.related_table_id,)).fetchone()
+def relation_test(conn, payload: RelationPayload, user: dict[str, Any]) -> dict[str, Any]:
+    main_table, _, main_fields, main_scope = table_data(conn, payload.main_table_id, user)
+    related_table, _, related_fields, related_scope = table_data(conn, payload.related_table_id, user)
     main_field = conn.execute("SELECT * FROM table_fields WHERE id=? AND table_id=?", (payload.main_field_id, payload.main_table_id)).fetchone()
     related_field = conn.execute("SELECT * FROM table_fields WHERE id=? AND table_id=?", (payload.related_field_id, payload.related_table_id)).fetchone()
     if not all((main_table, related_table, main_field, related_field)):
         raise HTTPException(422, "数据表或关联字段不存在")
     if main_field["data_type"] != related_field["data_type"] and {main_field["data_type"], related_field["data_type"]} != {"integer", "number"}:
         raise HTTPException(422, "关联字段类型不兼容，请先修改字段类型")
-    main_col = '"' + main_field["internal_name"] + '"'
-    related_col = '"' + related_field["internal_name"] + '"'
-    main_physical = '"' + main_table["physical_table"] + '"'
-    related_physical = '"' + related_table["physical_table"] + '"'
-    total = conn.execute(f"SELECT COUNT(*) FROM {main_physical}").fetchone()[0]
-    matched = conn.execute(f"SELECT COUNT(*) FROM {main_physical} m WHERE EXISTS(SELECT 1 FROM {related_physical} r WHERE r.{related_col}=m.{main_col})").fetchone()[0]
-    duplicates = conn.execute(f"SELECT COUNT(*) FROM (SELECT {related_col} FROM {related_physical} WHERE {related_col} IS NOT NULL GROUP BY {related_col} HAVING COUNT(*)>1)").fetchone()[0]
+    main_col = quote_identifier(main_field["internal_name"])
+    related_col = quote_identifier(related_field["internal_name"])
+    main_physical = quote_identifier(main_table["physical_table"])
+    related_physical = quote_identifier(related_table["physical_table"])
+    attach_work_order_registry(conn, main_table["physical_table"], related_table["physical_table"])
+    main_conditions, main_args = main_scope.conditions(main_fields)
+    related_conditions, related_args = related_scope.conditions(related_fields)
+    main_where = " WHERE " + " AND ".join(main_conditions) if main_conditions else ""
+    related_where = " WHERE " + " AND ".join(related_conditions) if related_conditions else ""
+    main_cte = f"WITH main_keys AS (SELECT {main_col} AS key FROM {main_physical}{main_where})"
+    related_cte = f"related_keys AS (SELECT {related_col} AS key FROM {related_physical}{related_where})"
+    total = conn.execute(f"{main_cte} SELECT COUNT(*) FROM main_keys", main_args).fetchone()[0]
+    matched = conn.execute(f"""{main_cte}, {related_cte} SELECT COUNT(*) FROM main_keys m
+        WHERE EXISTS(SELECT 1 FROM related_keys r WHERE r.key=m.key)""", [*main_args,*related_args]).fetchone()[0]
+    duplicates = conn.execute(f"""WITH {related_cte} SELECT COUNT(*) FROM (
+        SELECT key FROM related_keys WHERE key IS NOT NULL GROUP BY key HAVING COUNT(*)>1)""", related_args).fetchone()[0]
+    data_access.returned(1)
     return {"match_rate": round(matched / total * 100, 2) if total else 0, "matched_rows": matched, "total_rows": total, "duplicate_keys": duplicates, "risk_level": "warning" if duplicates else "normal", "message": "检测到重复关联键，可能放大数据量" if duplicates else "关联字段匹配正常"}
 
 
-@app.post("/api/relations/test")
+@protected.post("/api/relations/test")
 def test_relation(payload: RelationPayload, user: dict[str, Any] = Depends(require_roles("admin", "designer"))) -> dict[str, Any]:
     with connection() as conn:
-        return relation_test(conn, payload)
+        conn.execute("BEGIN")
+        return relation_test(conn, payload, user)
 
 
-@app.post("/api/relations")
+@protected.post("/api/relations")
 def create_relation(payload: RelationPayload, request: Request, user: dict[str, Any] = Depends(require_roles("admin", "designer"))) -> dict[str, Any]:
     with connection() as conn:
-        result = relation_test(conn, payload)
+        conn.execute("BEGIN IMMEDIATE")
+        result = relation_test(conn, payload, user)
         cursor = conn.execute("INSERT INTO relations(name,main_table_id,related_table_id,main_field_id,related_field_id,relation_type,join_type,match_rate,risk_level,status,created_by,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,'active',?,?,?)", (payload.name, payload.main_table_id, payload.related_table_id, payload.main_field_id, payload.related_field_id, payload.relation_type, payload.join_type, result["match_rate"], result["risk_level"], user["id"], now_text(), now_text()))
         audit(conn, user=user, action="relation.create", object_type="relation", object_id=cursor.lastrowid, ip_address=client_ip(request), summary=f"创建关联 {payload.name}")
         return {"id": cursor.lastrowid, **result}
@@ -593,7 +957,7 @@ def reports(status: str | None = None, user: dict[str, Any] = Depends(current_us
     return list_reports(user, status)
 
 
-@app.get("/api/reports/{report_id}")
+@protected.get("/api/reports/{report_id}")
 def report_detail(report_id: int, draft: bool = False, user: dict[str, Any] = Depends(current_user)) -> dict[str, Any]:
     return get_report(report_id, user, draft)
 
@@ -613,19 +977,19 @@ def report_publish(report_id: int, user: dict[str, Any] = Depends(require_roles(
     return publish_report(report_id, user)
 
 
-@app.post("/api/reports/{report_id}/query")
+@protected.post("/api/reports/{report_id}/query")
 def report_query(report_id: int, filters: dict[str, Any] | None = None, draft: bool = False, user: dict[str, Any] = Depends(current_user)) -> dict[str, Any]:
     return query_report(report_id, user, filters, draft)
 
 
-@app.get("/api/reports/{report_id}/export")
+@protected.get("/api/reports/{report_id}/export")
 def report_export(report_id: int, filters: str = "{}", user: dict[str, Any] = Depends(current_user)) -> FileResponse:
     try:
         parsed_filters = json.loads(filters)
     except json.JSONDecodeError as exc:
         raise HTTPException(422, "筛选条件格式错误") from exc
-    path = export_report(report_id, user, parsed_filters)
-    return FileResponse(path, filename=path.name, media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+    path, filename = export_report(report_id, user, parsed_filters)
+    return data_access.download(path, filename, lambda: verify_report_scope(report_id, user))
 
 
 @app.get("/api/payroll/context")
@@ -945,6 +1309,7 @@ def update_user(
     if payload.role == "city_uploader" and city not in JIANGXI_CITIES:
         raise HTTPException(422, "地市填报员必须绑定江西省地市")
     with connection() as conn:
+        conn.execute("BEGIN IMMEDIATE")
         target = conn.execute("SELECT * FROM users WHERE id=? AND status!='deleted'", (user_id,)).fetchone()
         if not target:
             raise HTTPException(404, "用户不存在")
@@ -1005,6 +1370,7 @@ def delete_user(
     if user_id == user["id"]:
         raise HTTPException(409, "不能删除当前登录账号")
     with connection() as conn:
+        conn.execute("BEGIN IMMEDIATE")
         target = conn.execute(
             "SELECT id,username,display_name,role,status FROM users WHERE id=? AND status!='deleted'",
             (user_id,),
@@ -1105,6 +1471,13 @@ def user_status(user_id: int, active: bool, request: Request, user: dict[str, An
     if user_id == user["id"] and not active:
         raise HTTPException(409, "不能停用当前登录账号")
     with connection() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        target = conn.execute("SELECT role,status FROM users WHERE id=? AND status!='deleted'", (user_id,)).fetchone()
+        if target is None:
+            raise HTTPException(404, "用户不存在或已经删除")
+        if not active and target["role"] == "admin" and target["status"] == "active":
+            if conn.execute("SELECT COUNT(*) FROM users WHERE role='admin' AND status='active'").fetchone()[0] <= 1:
+                raise HTTPException(409, "系统必须至少保留一个启用的管理员账号")
         conn.execute("UPDATE users SET status=?,updated_at=? WHERE id=?", ("active" if active else "disabled", now_text(), user_id))
         audit(conn, user=user, action="user.status", object_type="user", object_id=user_id, ip_address=client_ip(request), summary="启用账号" if active else "停用账号")
         return {"id": user_id, "status": "active" if active else "disabled"}
@@ -1114,8 +1487,24 @@ def user_status(user_id: int, active: bool, request: Request, user: dict[str, An
 def set_table_permission(payload: TablePermissionPayload, request: Request, user: dict[str, Any] = Depends(require_roles("admin"))) -> dict[str, bool]:
     with connection() as conn:
         if payload.enabled:
+            conn.execute("BEGIN IMMEDIATE")
+            table = conn.execute("SELECT * FROM data_tables WHERE id=? AND deleted_at IS NULL", (payload.table_id,)).fetchone()
+            if not table:
+                raise HTTPException(404, "数据表不存在")
+            fields = {row[0] for row in conn.execute("SELECT display_name FROM table_fields WHERE table_id=?", (payload.table_id,))}
+            try:
+                scope = validate_scope(table, fields, payload.full_table, payload.city_field, payload.cities,
+                                       payload.county_field, payload.counties, bound_city=payload.bound_city)
+            except ValueError as exc:
+                raise HTTPException(422, str(exc)) from exc
             conn.execute("INSERT OR IGNORE INTO table_permissions(department_id,table_id) VALUES(?,?)", (payload.department_id, payload.table_id))
-            conn.execute("INSERT INTO row_permissions(department_id,table_id,city_field,cities_json,county_field,counties_json) VALUES(?,?,?,?,?,?) ON CONFLICT(department_id,table_id) DO UPDATE SET city_field=excluded.city_field,cities_json=excluded.cities_json,county_field=excluded.county_field,counties_json=excluded.counties_json", (payload.department_id, payload.table_id, payload.city_field, json.dumps(payload.cities, ensure_ascii=False), payload.county_field, json.dumps(payload.counties, ensure_ascii=False)))
+            conn.execute("""INSERT INTO row_permissions(department_id,table_id,city_field,cities_json,county_field,counties_json,full_table,bound_city)
+                VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(department_id,table_id) DO UPDATE SET
+                city_field=excluded.city_field,cities_json=excluded.cities_json,
+                county_field=excluded.county_field,counties_json=excluded.counties_json,
+                full_table=excluded.full_table,bound_city=excluded.bound_city""",
+                (payload.department_id,payload.table_id,scope.city_field,json.dumps(scope.cities,ensure_ascii=False),
+                 scope.county_field,json.dumps(scope.counties,ensure_ascii=False),scope.mode=="full",scope.mode=="bound_city"))
         else:
             conn.execute("DELETE FROM table_permissions WHERE department_id=? AND table_id=?", (payload.department_id, payload.table_id))
             conn.execute("DELETE FROM row_permissions WHERE department_id=? AND table_id=?", (payload.department_id, payload.table_id))
@@ -1137,14 +1526,31 @@ def set_report_permission(payload: ReportPermissionPayload, request: Request, us
 @app.get("/api/admin/permissions")
 def permissions(user: dict[str, Any] = Depends(require_roles("admin"))) -> dict[str, Any]:
     with connection() as conn:
-        table_rows = conn.execute("SELECT p.department_id,p.table_id,d.name department_name,t.name table_name,r.city_field,r.cities_json,r.county_field,r.counties_json FROM table_permissions p JOIN departments d ON d.id=p.department_id JOIN data_tables t ON t.id=p.table_id LEFT JOIN row_permissions r ON r.department_id=p.department_id AND r.table_id=p.table_id ORDER BY d.id,t.id").fetchall()
+        table_rows = conn.execute("""SELECT p.department_id,p.table_id,t.id,t.physical_table,
+            d.name department_name,t.name table_name,r.city_field,r.cities_json,
+            r.county_field,r.counties_json,r.full_table,r.bound_city
+            FROM table_permissions p JOIN departments d ON d.id=p.department_id
+            JOIN data_tables t ON t.id=p.table_id
+            LEFT JOIN row_permissions r ON r.department_id=p.department_id AND r.table_id=p.table_id
+            WHERE t.deleted_at IS NULL ORDER BY d.id,t.id""").fetchall()
+        grants = []
+        for row in table_rows:
+            fields = {item[0] for item in conn.execute("SELECT display_name FROM table_fields WHERE table_id=?", (row["table_id"],))}
+            scope = scope_for_department(row, fields, row)
+            grants.append({"department_id":row["department_id"],"table_id":row["table_id"],
+                           "department_name":row["department_name"],"table_name":row["table_name"],
+                           "scope_status":scope.mode if scope else "unconfigured",
+                           "city_field":scope.city_field if scope else row["city_field"],
+                           "county_field":scope.county_field if scope else row["county_field"],
+                           "cities":scope.cities if scope else [],"counties":scope.counties if scope else []})
         report_rows = conn.execute("SELECT p.department_id,p.report_id,d.name department_name,r.name report_name FROM report_permissions p JOIN departments d ON d.id=p.department_id JOIN reports r ON r.id=p.report_id ORDER BY d.id,r.id").fetchall()
         payroll_rows = conn.execute("""SELECT p.user_id,p.can_view,p.can_export,u.username,
           u.display_name,d.name department_name FROM payroll_permissions p
           JOIN users u ON u.id=p.user_id JOIN departments d ON d.id=u.department_id
           ORDER BY u.display_name""").fetchall()
         return {
-            "table_permissions": [{**dict(row), "cities": json.loads(row["cities_json"] or "[]"), "counties": json.loads(row["counties_json"] or "[]")} for row in table_rows],
+            "table_permissions": grants,
+            "full_table_ids": sorted(full_table_ids()),
             "report_permissions": [dict(row) for row in report_rows],
             "payroll_permissions": [dict(row) for row in payroll_rows],
         }
@@ -1164,6 +1570,8 @@ def delete_dataset(table_id: int, request: Request, user: dict[str, Any] = Depen
         table = conn.execute("SELECT * FROM data_tables WHERE id=? AND deleted_at IS NULL", (table_id,)).fetchone()
         if not table:
             raise HTTPException(404, "数据表不存在")
+        if table["physical_table"] in {work_order_audit.PHYSICAL, account_change_audit.PHYSICAL}:
+            raise HTTPException(409, "专项稽核的数据权限入口由系统维护")
         dependencies = [dict(row) for row in conn.execute("SELECT id,name,'relation' type FROM relations WHERE (main_table_id=? OR related_table_id=?) AND deleted_at IS NULL UNION ALL SELECT id,name,'formula' type FROM formulas WHERE table_id=? AND deleted_at IS NULL", (table_id, table_id, table_id))]
         if dependencies:
             raise HTTPException(409, {"message": "数据表仍被关联或指标引用，请先处理依赖", "dependencies": dependencies})
@@ -1535,3 +1943,107 @@ async def ai_cutover_audit(payload: CutoverSemanticPayload, user: dict[str, Any]
             return {"plan": parsed.get("plan", {}), "review": parsed.get("review", {})}
     except Exception as exc:
         raise HTTPException(502, f"割接语义稽核调用失败：{exc}") from exc
+
+
+@protected.get("/api/admin/data-access/events")
+def access_events(
+    page: int = Query(1, ge=1, le=100_000),
+    page_size: int = Query(30, ge=1, le=100),
+    user_id: int | None = None,
+    department_id: int | None = None,
+    operation: str | None = Query(None, max_length=60),
+    phase: str | None = Query(None, max_length=30),
+    request_id: str | None = Query(None, pattern=r"^[0-9a-f]{32}$"),
+    since: datetime | None = None,
+    until: datetime | None = None,
+    user=Depends(require_roles("admin")),
+):
+    clauses, params = [], []
+    for field, value in (
+        ("user_id", user_id), ("department_id", department_id), ("operation", operation),
+        ("phase", phase), ("request_id", request_id),
+    ):
+        if value is not None:
+            clauses.append(f"{field}=?")
+            params.append(value)
+    for date, comparator in ((since, ">="), (until, "<")):
+        if date is None:
+            continue
+        if date.tzinfo is None:
+            raise HTTPException(422, "时间筛选须包含时区")
+        clauses.append(f"created_at{comparator}?")
+        params.append(date.astimezone(ZoneInfo(TIMEZONE)).isoformat(timespec="seconds"))
+    where = " WHERE " + " AND ".join(clauses) if clauses else ""
+    with data_access.connect() as conn:
+        total = conn.execute(f"SELECT COUNT(*) FROM access_events{where}", params).fetchone()[0]
+        records = conn.execute(f"""SELECT * FROM access_events{where}
+            ORDER BY id DESC LIMIT ? OFFSET ?""", [*params,page_size,(page-1)*page_size]).fetchall()
+    rows = []
+    for record in records:
+        row = dict(record)
+        details = json.loads(row["details"])
+        if request_id is None:
+            details.pop("object_keys", None)
+        row["details"] = details
+        rows.append(row)
+    data_access.returned(len(rows))
+    return {"rows": rows, "total": total, "page": page}
+
+
+class ExportApprovalPayload(BaseModel):
+    user_id: int
+    operation: str
+    object_id: str
+    max_rows: int = Field(ge=1, le=50_000)
+    expires_at: datetime
+    reference: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9_-]{1,63}$")
+
+
+@app.put("/api/admin/data-access/export-approval")
+def save_export_approval(payload: ExportApprovalPayload, user=Depends(require_roles("admin"))):
+    if payload.user_id == user["id"]:
+        raise HTTPException(422, "导出额度须由另一名管理员审批")
+    if payload.operation == "work_audit_export":
+        work_order_audit._check_month(payload.object_id)
+    elif payload.operation not in {"dataset_export", "report_export"} or not re.fullmatch(r"[1-9][0-9]{0,17}", payload.object_id):
+        raise HTTPException(422, "导出操作或对象编号无效")
+    now = datetime.now(ZoneInfo(TIMEZONE))
+    if not payload.expires_at.tzinfo or not now < payload.expires_at <= now + timedelta(days=1):
+        raise HTTPException(422, "临时额度须在未来24小时内到期，并包含时区")
+    with connection() as conn:
+        account = conn.execute("SELECT role FROM users WHERE id=? AND status='active'", (payload.user_id,)).fetchone()
+        if not account:
+            raise HTTPException(404, "申请账号不存在或已停用")
+        if account["role"] == "admin":
+            raise HTTPException(422, "管理员可直接导出，无需申请临时额度")
+    expires = payload.expires_at.astimezone(ZoneInfo(TIMEZONE)).isoformat(timespec="seconds")
+    with data_access.connect() as conn:
+        conn.execute("""INSERT INTO export_approvals VALUES(?,?,?,?,?,?,?)
+            ON CONFLICT(user_id,operation,object_id) DO UPDATE SET
+            max_rows=excluded.max_rows,expires_at=excluded.expires_at,approved_by=excluded.approved_by,
+            reference=excluded.reference""",
+            (payload.user_id,payload.operation,payload.object_id,payload.max_rows,expires,user["id"],payload.reference))
+        conn.execute("""INSERT INTO access_events(request_id,created_at,user_id,role,department_id,operation,
+            object_id,status,phase,elapsed_ms,details) VALUES(?,?,?,?,?,'export_approval',?,200,'approved',0,?)""",
+            (data_access.uuid4().hex,db.now_text(),user["id"],user["role"],user["department_id"],payload.object_id,
+             json.dumps({**payload.model_dump(mode="json"), "expires_at": expires})))
+    return {"expires_at": expires}
+
+
+@app.delete("/api/admin/data-access/export-approval")
+def revoke_export_approval(user_id: int, operation: str, object_id: str, user=Depends(require_roles("admin"))):
+    if operation not in {"work_audit_export", "dataset_export", "report_export"} or not re.fullmatch(
+        r"[0-9]{4}-[0-9]{2}|[1-9][0-9]{0,17}", object_id
+    ):
+        raise HTTPException(422, "导出操作或对象编号无效")
+    with data_access.connect() as conn:
+        conn.execute("DELETE FROM export_approvals WHERE user_id=? AND operation=? AND object_id=?",
+                     (user_id,operation,object_id))
+        conn.execute("""INSERT INTO access_events(request_id,created_at,user_id,role,department_id,operation,
+            object_id,status,phase,elapsed_ms,details) VALUES(?,?,?,?,?,'export_approval',?,200,'revoked',0,?)""",
+            (data_access.uuid4().hex,db.now_text(),user["id"],user["role"],user["department_id"],object_id,
+             json.dumps({"user_id":user_id,"operation":operation})))
+    return {"success": True}
+
+
+app.include_router(protected)

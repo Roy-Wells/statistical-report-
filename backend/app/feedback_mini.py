@@ -6,10 +6,8 @@ import json
 import os
 import secrets
 import time
-from collections import defaultdict, deque
 from io import BytesIO
 from pathlib import Path
-from threading import Lock
 from typing import Any
 
 import httpx
@@ -20,16 +18,14 @@ from pydantic import BaseModel, Field
 from starlette.datastructures import Headers
 
 from . import feedback_service as feedback
-from . import salary_analysis
+from . import auth_sessions, mfa, salary_analysis
 from .db import audit, connection, now_text, rows_to_dicts
-from .security import hash_password, verify_password
+from .security import hash_password
 
 router = APIRouter(prefix="/api/mini/feedback", tags=["微信小程序反馈"])
 bearer = HTTPBearer(auto_error=False)
 SESSION_SECONDS = 12 * 3600
 UPLOAD_SECONDS = 24 * 3600
-_attempts: dict[str, deque[float]] = defaultdict(deque)
-_attempt_lock = Lock()
 
 
 def _sha(value: bytes | str) -> str:
@@ -48,22 +44,6 @@ def _key(value: str) -> str:
 
 def _dev_enabled() -> bool:
     return os.getenv("WECHAT_MINI_DEV_AUTH", "0") == "1"
-
-
-def _rate_limit(request: Request, username: str) -> None:
-    key = (request.client.host if request.client else "unknown") + ':' + username.lower()[:100]
-    now = time.monotonic()
-    with _attempt_lock:
-        if len(_attempts) > 2000:
-            for old in list(_attempts):
-                if not _attempts[old] or now - _attempts[old][-1] > 600:
-                    del _attempts[old]
-        attempts = _attempts[key]
-        while attempts and now - attempts[0] > 600:
-            attempts.popleft()
-        if len(attempts) >= 15:
-            raise HTTPException(429, "登录尝试过多，请稍后重试")
-        attempts.append(now)
 
 
 async def exchange_wechat(code: str) -> tuple[str, str]:
@@ -151,6 +131,7 @@ class Credentials(BaseModel):
     username: str = Field(min_length=1, max_length=100)
     password: str = Field(min_length=1, max_length=256)
     new_password: str | None = Field(default=None, min_length=8, max_length=256)
+    otp: str | None = Field(default=None, max_length=24)
 
 
 class BindPayload(Credentials):
@@ -159,9 +140,11 @@ class BindPayload(Credentials):
 
 def _credential_user(conn: Any, payload: Credentials) -> dict[str, Any]:
     row = conn.execute("SELECT id,password_hash,status,must_change_password FROM users WHERE username=?", (payload.username.strip(),)).fetchone()
-    if not row or row['status'] != 'active' or not verify_password(payload.password, row['password_hash']):
+    if not auth_sessions.verifies(row, payload.password):
         raise HTTPException(401, "账号或密码错误，或账号已停用")
     user = _load_user(conn, row['id'])
+    if user['role'] == 'admin':
+        mfa.verify(conn, user['id'], payload.otp)
     if row['must_change_password']:
         if not payload.new_password:
             raise HTTPException(409, "首次登录需要设置新密码")
@@ -187,7 +170,7 @@ async def login(payload: LoginCode) -> dict[str, Any]:
 
 @router.post('/auth/bind')
 async def bind(payload: BindPayload, request: Request) -> dict[str, Any]:
-    _rate_limit(request, payload.username)
+    subject = auth_sessions.start_login(request, payload.username)
     app_id, open_id = await exchange_wechat(payload.code)
     with connection() as conn:
         conn.execute('BEGIN IMMEDIATE')
@@ -198,6 +181,7 @@ async def bind(payload: BindPayload, request: Request) -> dict[str, Any]:
             raise HTTPException(409, "微信或工作账号已绑定其他身份，请联系管理员解除绑定")
         binding_id = by_open['id'] if by_open else conn.execute("INSERT INTO feedback_mini_bindings(app_id,open_id,user_id,created_at) VALUES(?,?,?,?)", (app_id, open_id, user['id'], now_text())).lastrowid
         audit(conn, user=user, action='feedback.mini.bind', object_type='user', object_id=user['id'], summary='微信小程序账号绑定')
+        auth_sessions.reset_account_budget(conn, subject)
         return _session(conn, user, binding_id, 'wechat')
 
 
@@ -205,10 +189,11 @@ async def bind(payload: BindPayload, request: Request) -> dict[str, Any]:
 def dev_login(payload: Credentials, request: Request) -> dict[str, Any]:
     if not _dev_enabled():
         raise HTTPException(404, "开发联调登录未启用")
-    _rate_limit(request, payload.username)
+    subject = auth_sessions.start_login(request, payload.username)
     with connection() as conn:
         conn.execute('BEGIN IMMEDIATE')
         user = _credential_user(conn, payload)
+        auth_sessions.reset_account_budget(conn, subject)
         return _session(conn, user, None, 'dev')
 
 

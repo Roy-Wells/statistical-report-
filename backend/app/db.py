@@ -7,6 +7,7 @@ import shutil
 import sqlite3
 from contextlib import contextmanager
 from datetime import datetime, timedelta
+from pathlib import Path
 from typing import Any, Iterator
 from zoneinfo import ZoneInfo
 
@@ -19,9 +20,9 @@ def now_text() -> str:
 
 
 @contextmanager
-def connection() -> Iterator[sqlite3.Connection]:
+def connection(*, path: Path | None = None, timeout: float = 30) -> Iterator[sqlite3.Connection]:
     ensure_directories()
-    conn = sqlite3.connect(DB_PATH, timeout=30)
+    conn = sqlite3.connect(path or DB_PATH, timeout=timeout, uri=True)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
     conn.execute("PRAGMA journal_mode = WAL")
@@ -33,6 +34,20 @@ def connection() -> Iterator[sqlite3.Connection]:
         raise
     finally:
         conn.close()
+
+
+WORK_ORDER_REGISTRY = "work_order_audit_registry"
+ACCOUNT_CHANGE_REGISTRY = "account_change_audit_registry"
+
+
+def work_order_db_path(platform_path: Path | None = None) -> Path:
+    return (platform_path or DB_PATH).with_name("work-order-audit.db")
+
+
+def attach_work_order_registry(conn: sqlite3.Connection, *physical_tables: str) -> None:
+    if WORK_ORDER_REGISTRY in physical_tables and not any(r[1]=="wo_registry" for r in conn.execute("PRAGMA database_list")):
+        conn.execute("ATTACH DATABASE ? AS wo_registry",(work_order_db_path().as_uri()+"?mode=ro",))
+        conn.execute(f"CREATE TEMP VIEW {WORK_ORDER_REGISTRY} AS SELECT * FROM wo_registry.{WORK_ORDER_REGISTRY}")
 
 
 def rows_to_dicts(rows: list[sqlite3.Row]) -> list[dict[str, Any]]:
@@ -117,6 +132,8 @@ CREATE TABLE IF NOT EXISTS row_permissions (
   cities_json TEXT NOT NULL DEFAULT '[]',
   county_field TEXT,
   counties_json TEXT NOT NULL DEFAULT '[]',
+  full_table INTEGER NOT NULL DEFAULT 0 CHECK(full_table IN (0,1)),
+  bound_city INTEGER NOT NULL DEFAULT 0 CHECK(bound_city IN (0,1)),
   UNIQUE(department_id, table_id)
 );
 CREATE TABLE IF NOT EXISTS relations (
@@ -426,6 +443,11 @@ def init_database() -> None:
     _migrate_users_table()
     with connection() as conn:
         conn.executescript(SCHEMA)
+        row_scope_fields = {row["name"] for row in conn.execute("PRAGMA table_info(row_permissions)")}
+        if "full_table" not in row_scope_fields:
+            conn.execute("ALTER TABLE row_permissions ADD COLUMN full_table INTEGER NOT NULL DEFAULT 0 CHECK(full_table IN (0,1))")
+        if "bound_city" not in row_scope_fields:
+            conn.execute("ALTER TABLE row_permissions ADD COLUMN bound_city INTEGER NOT NULL DEFAULT 0 CHECK(bound_city IN (0,1))")
         conn.execute("PRAGMA optimize")
         _seed(conn)
         _seed_payroll(conn)
@@ -510,6 +532,40 @@ def _migrate(conn: sqlite3.Connection) -> None:
         binding_id INTEGER REFERENCES feedback_mini_bindings(id) ON DELETE CASCADE,
         login_mode TEXT NOT NULL, expires_at INTEGER NOT NULL, created_at TEXT NOT NULL
       );
+      CREATE INDEX IF NOT EXISTS feedback_mini_sessions_user ON feedback_mini_sessions(user_id);
+      CREATE TABLE IF NOT EXISTS web_sessions (
+        token_hash TEXT PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id),
+        channel TEXT NOT NULL CHECK(channel IN ('api','browser')), expires_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS web_sessions_user ON web_sessions(user_id);
+      CREATE INDEX IF NOT EXISTS web_sessions_expiry ON web_sessions(expires_at);
+      CREATE TABLE IF NOT EXISTS auth_login_budgets (
+        subject TEXT PRIMARY KEY, attempts INTEGER NOT NULL,
+        expires_at INTEGER NOT NULL, blocked_until INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS auth_login_budgets_expiry ON auth_login_budgets(expires_at);
+      CREATE TABLE IF NOT EXISTS admin_totp (
+        user_id INTEGER PRIMARY KEY REFERENCES users(id), encrypted_secret TEXT NOT NULL,
+        last_counter INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS admin_totp_pending (
+        token_hash TEXT PRIMARY KEY REFERENCES web_sessions(token_hash) ON DELETE CASCADE,
+        encrypted_secret TEXT NOT NULL, expires_at INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS admin_recovery_codes (
+        user_id INTEGER NOT NULL REFERENCES users(id), code_hash TEXT NOT NULL,
+        PRIMARY KEY(user_id,code_hash)
+      );
+      CREATE TRIGGER IF NOT EXISTS revoke_changed_user_sessions
+      AFTER UPDATE OF username,password_hash,role,department_id,city,status,must_change_password ON users
+      WHEN OLD.username IS NOT NEW.username OR OLD.password_hash IS NOT NEW.password_hash
+        OR OLD.role IS NOT NEW.role OR OLD.department_id IS NOT NEW.department_id
+        OR OLD.city IS NOT NEW.city OR OLD.status IS NOT NEW.status
+        OR OLD.must_change_password IS NOT NEW.must_change_password
+      BEGIN
+        DELETE FROM web_sessions WHERE user_id=NEW.id;
+        DELETE FROM feedback_mini_sessions WHERE user_id=NEW.id;
+      END;
       CREATE TABLE IF NOT EXISTS feedback_mini_uploads (
         id TEXT PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id), upload_key TEXT NOT NULL,
         filename TEXT NOT NULL, content_type TEXT NOT NULL, content BLOB NOT NULL,

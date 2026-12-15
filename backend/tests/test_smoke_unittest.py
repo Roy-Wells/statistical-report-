@@ -94,13 +94,18 @@ class PlatformSmokeTests(unittest.TestCase):
         self.assertFalse(self.client.get(base+'/report?start=203203&end=203203',headers=owner_headers).json()['ready'])
         self.assertEqual(self.client.get(base+'/report?start=203200&end=203201',headers=owner_headers).status_code,422)
         with patch.dict(os.environ,{'WECHAT_MINI_DEV_AUTH':'1'}):
-            r=self.client.post('/api/mini/feedback/auth/dev-login',json={'username':owner,'password':TEST_PASSWORD,'new_password':'N'+secrets.token_urlsafe(16)})
+            new_password='N'+secrets.token_urlsafe(16)
+            r=self.client.post('/api/mini/feedback/auth/dev-login',json={'username':owner,'password':TEST_PASSWORD,'new_password':new_password})
             self.assertEqual(r.status_code,200,r.text)
             mini_headers={'Authorization':'Bearer '+r.json()['access_token']}
             mini_resp=self.client.get('/api/mini/feedback/salary/report'+query,headers=mini_headers)
             self.assertEqual(mini_resp.status_code,200,mini_resp.text)
             mini=mini_resp.json();self.assertEqual(mini['kpi'],web['kpi']);self.assertEqual(mini['categories'],web['categories']);self.assertNotIn('individual_anomalies',mini);self.assertNotIn('county_anomalies',mini);self.assertNotIn('Synthetic-private-person',mini_resp.text)
             self.assertEqual(self.client.get('/api/mini/feedback/salary/report'+query+'&city=九江市',headers=mini_headers).status_code,403)
+            self.assertEqual(self.client.get(base+'/report'+query,headers=owner_headers).status_code,401)
+            owner_login=self.client.post('/api/auth/login',json={'username':owner,'password':new_password})
+            self.assertEqual(owner_login.status_code,200)
+            owner_headers={'Authorization':'Bearer '+owner_login.json()['access_token']}
         with connection() as conn:
             conn.execute("UPDATE settlement_fees SET amount_cents=0 WHERE city='南昌市' AND month='203201'")
             # An optional non-home identity can legitimately be blank; financial amounts still count.

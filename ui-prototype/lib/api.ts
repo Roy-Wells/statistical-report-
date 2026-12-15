@@ -1,8 +1,11 @@
 'use client';
 
+const loopback = typeof window !== 'undefined' && window.location.hostname === 'localhost' ? 'localhost' : '127.0.0.1';
 export const API_BASE =
   process.env.NEXT_PUBLIC_API_URL?.replace(/\/$/, '') ??
-  'http://127.0.0.1:8000/api';
+  `http://${loopback}:8000/api`;
+
+export const MAX_IMPORT_FILE_BYTES = 200 * 1024 * 1024;
 
 export type CurrentUser = {
   id: number;
@@ -17,6 +20,9 @@ export type CurrentUser = {
   payroll_export?: boolean;
   feedback_access?: boolean;
   salary_analysis_access?: boolean;
+  work_order_audit_access?: boolean;
+  account_change_audit_access?: boolean;
+  bound_data_access?: boolean;
 };
 
 export type PayrollIssue = {
@@ -117,7 +123,7 @@ export type DataTable = {
   name: string;
   source_file: string;
   source_sheet?: string;
-  row_count: number;
+  row_count: number | null;
   column_count: number;
   status: string;
   updated_at: string;
@@ -161,18 +167,19 @@ export class ApiError extends Error {
   }
 }
 
-export function getToken() {
-  return typeof window === 'undefined'
-    ? ''
-    : window.localStorage.getItem('indicator-platform-token') || '';
+export const SESSION_ENDED = 'indicator-platform-session-ended';
+
+export function notifySessionEnded() {
+  window.dispatchEvent(new Event(SESSION_ENDED));
 }
 
-export function setToken(token: string) {
-  window.localStorage.setItem('indicator-platform-token', token);
-}
-
-export function clearToken() {
-  window.localStorage.removeItem('indicator-platform-token');
+function requestOptions(options: RequestInit): RequestInit {
+  const headers = new Headers(options.headers);
+  headers.set('X-Report-Browser', '1');
+  if (options.body && !(options.body instanceof FormData)) {
+    headers.set('Content-Type', 'application/json');
+  }
+  return { ...options, credentials: 'include', headers };
 }
 
 async function parseResponse(response: Response) {
@@ -185,20 +192,17 @@ export async function api<T>(
   path: string,
   options: RequestInit = {},
 ): Promise<T> {
-  const headers = new Headers(options.headers);
-  const token = getToken();
-  if (token) headers.set('Authorization', `Bearer ${token}`);
-  if (options.body && !(options.body instanceof FormData)) {
-    headers.set('Content-Type', 'application/json');
-  }
   let response: Response;
   try {
-    response = await fetch(`${API_BASE}${path}`, { ...options, headers });
+    response = await fetch(`${API_BASE}${path}`, requestOptions(options));
   } catch {
     throw new ApiError(
       0,
       '无法连接本地数据服务，请确认后台服务已经启动',
     );
+  }
+  if (response.status === 413 && !response.headers.get('content-type')?.includes('application/json')) {
+    throw new ApiError(413, '服务器拒绝接收该文件。请联系管理员检查 Nginx 的上传大小限制。');
   }
   const data: any = await parseResponse(response);
   if (!response.ok) {
@@ -207,7 +211,7 @@ export async function api<T>(
       typeof detail === 'string'
         ? detail
         : detail?.message || `请求失败（${response.status}）`;
-    if (response.status === 401) clearToken();
+    if (response.status === 401) notifySessionEnded();
     throw new ApiError(response.status, message, detail);
   }
   return data as T;
@@ -218,13 +222,9 @@ export async function download(
   fallbackName: string,
   options: RequestInit = {},
 ) {
-  const headers = new Headers(options.headers);
-  headers.set('Authorization', `Bearer ${getToken()}`);
-  if (options.body && !(options.body instanceof FormData)) {
-    headers.set('Content-Type', 'application/json');
-  }
-  const response = await fetch(`${API_BASE}${path}`, { ...options, headers });
+  const response = await fetch(`${API_BASE}${path}`, requestOptions(options));
   if (!response.ok) {
+    if (response.status === 401) notifySessionEnded();
     const data: any = await parseResponse(response);
     throw new ApiError(response.status, data?.detail || '导出失败', data);
   }

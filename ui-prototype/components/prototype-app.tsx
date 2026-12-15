@@ -29,6 +29,7 @@ import {
   FileSpreadsheet,
   FileWarning,
   Filter,
+  Fingerprint,
   FolderKanban,
   Gauge,
   GripVertical,
@@ -127,15 +128,15 @@ import { Textarea } from '@/components/ui/textarea';
 import {
   api,
   ApiError,
-  clearToken,
+  notifySessionEnded,
   CurrentUser,
   DataTable,
   download,
-  getToken,
+  MAX_IMPORT_FILE_BYTES,
   PayrollAuditResult,
   PayrollContext,
   PayrollSubmission,
-  setToken,
+  SESSION_ENDED,
   SettlementContext,
   SettlementAdminEntry,
   SettlementEntry,
@@ -146,6 +147,9 @@ import CutoverAuditModule from '@/components/cutover-audit-module';
 import MaterialManagementModule from '@/components/material-management-module';
 import FeedbackModule from '@/components/feedback-module';
 import SalaryAnalysisModule from '@/components/salary-analysis-module';
+import WorkOrderAudit from '@/components/work-order-audit';
+import AccountChangeAudit from '@/components/account-change-audit';
+import AdminAuthenticator from '@/components/admin-authenticator';
 
 const JIANGXI_CITIES = [
   '南昌市',
@@ -167,6 +171,8 @@ type PageKey =
   | 'payroll'
   | 'settlement'
   | 'salary-analysis'
+  | 'work-order-audit'
+  | 'account-change-audit'
   | 'feedback'
   | 'raw'
   | 'relations'
@@ -184,6 +190,8 @@ const pageTitles: Record<PageKey, string> = {
   payroll: '装维薪酬稽核',
   settlement: '装维结算费用统计',
   'salary-analysis': '装维薪酬分析',
+  'work-order-audit': '工单异常稽核',
+  'account-change-audit': '账号变动异常稽核',
   feedback: '一线流程意见反馈',
   raw: '线下工单原始报表',
   relations: '表关联',
@@ -193,6 +201,13 @@ const pageTitles: Record<PageKey, string> = {
   permissions: '权限管理',
   system: '系统管理',
 };
+
+function initialAnalyticsPage(user: CurrentUser): PageKey {
+  const page = new URLSearchParams(window.location.search).get('page');
+  if (page === 'account-change-audit' && user.account_change_audit_access) return page;
+  if (page === 'work-order-audit' && user.work_order_audit_access) return page;
+  return 'dashboard';
+}
 
 const trendData = [
   { month: '4月', total: 8260, timely: 7680, rate: 92.98 },
@@ -233,25 +248,36 @@ export default function PrototypeApp() {
   };
 
   useEffect(() => {
-    if (!getToken()) {
-      setAuthLoading(false);
-      return;
-    }
-    api<CurrentUser>('/auth/me')
+    try { window.localStorage.removeItem('indicator-platform-token'); } catch {}
+    const controller = new AbortController();
+    const reset = () => {
+      setUser(null);
+      setPage('dashboard');
+      setModule('analytics');
+    };
+    window.addEventListener(SESSION_ENDED, reset);
+    api<CurrentUser>('/auth/me', { signal: controller.signal, cache: 'no-store' })
       .then((currentUser) => {
+        if (controller.signal.aborted) return;
         setUser(currentUser);
         setModule(currentUser.role === 'cutover_auditor' ? 'cutover' : 'analytics');
+        setPage(initialAnalyticsPage(currentUser));
       })
-      .catch(() => clearToken())
-      .finally(() => setAuthLoading(false));
+      .catch(() => undefined)
+      .finally(() => { if (!controller.signal.aborted) setAuthLoading(false); });
+    return () => {
+      controller.abort();
+      window.removeEventListener(SESSION_ENDED, reset);
+    };
   }, []);
 
-  const logout = () => {
-    api('/auth/logout', { method: 'POST' }).catch(() => undefined);
-    clearToken();
-    setUser(null);
-    setPage('dashboard');
-    setModule('analytics');
+  const logout = async () => {
+    try {
+      await api('/auth/logout', { method: 'POST' });
+      notifySessionEnded();
+    } catch (reason) {
+      if (!(reason instanceof ApiError) || reason.status !== 401) flash('退出登录失败，请重试');
+    }
   };
 
   if (authLoading) {
@@ -270,7 +296,7 @@ export default function PrototypeApp() {
       <LoginScreen
         onLogin={(loggedInUser) => {
           setUser(loggedInUser);
-          setPage('dashboard');
+          setPage(initialAnalyticsPage(loggedInUser));
           setModule(loggedInUser.role === 'cutover_auditor' ? 'cutover' : 'analytics');
           flash('登录成功，欢迎回来');
         }}
@@ -339,10 +365,13 @@ export default function PrototypeApp() {
             <SettlementFeeScreen user={user} flash={flash} />
           )}
           {page === 'salary-analysis' && user.salary_analysis_access && <SalaryAnalysisModule user={user} />}
+          {page === 'work-order-audit' && user.work_order_audit_access && <WorkOrderAudit />}
+          {page === 'account-change-audit' && user.account_change_audit_access && <AccountChangeAudit user={user} />}
           {page === 'feedback' && (
             <FeedbackModule user={user} flash={flash} />
           )}
-          {page === 'raw' && <RawReportScreen flash={flash} />}
+          {page === 'raw' && <RawReportScreen flash={flash} isAdmin={user.role === 'admin'}
+            canExport={user.role !== 'city_uploader'} />}
           {page === 'relations' && (
             <RelationsScreen navigate={navigate} flash={flash} />
           )}
@@ -375,6 +404,8 @@ function LoginScreen({
 }) {
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
+  const [otp, setOtp] = useState('');
+  const [needsOtp, setNeedsOtp] = useState(false);
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
 
@@ -383,15 +414,14 @@ function LoginScreen({
     setLoading(true);
     try {
       const result = await api<{
-        access_token: string;
         user: CurrentUser;
       }>('/auth/login', {
         method: 'POST',
-        body: JSON.stringify({ username, password }),
+        body: JSON.stringify({ username, password, otp: otp || undefined, browser_session: true }),
       });
-      setToken(result.access_token);
       onLogin(result.user);
     } catch (reason) {
+      if (reason instanceof ApiError && reason.status === 428) setNeedsOtp(true);
       setError(
         reason instanceof ApiError ? reason.message : '登录失败，请稍后重试',
       );
@@ -449,7 +479,7 @@ function LoginScreen({
                 <UserRound className="absolute left-3 top-1/2 size-4 -translate-y-1/2 text-slate-400" />
                 <Input
                   value={username}
-                  onChange={(event) => setUsername(event.target.value)}
+                  onChange={(event) => { setUsername(event.target.value); setOtp(''); setNeedsOtp(false); }}
                   onKeyDown={(event) => event.key === 'Enter' && login()}
                   className="h-11 bg-white pl-10"
                   autoComplete="username"
@@ -470,6 +500,12 @@ function LoginScreen({
                 />
               </div>
             </label>
+            {needsOtp && <label className="block">
+              <span className="mb-2 block text-sm font-medium">验证器验证码或恢复码</span>
+              <Input value={otp} onChange={(event) => setOtp(event.target.value)}
+                onKeyDown={(event) => event.key === 'Enter' && login()}
+                autoComplete="one-time-code" maxLength={24} className="h-11 bg-white" />
+            </label>}
             <div className="flex items-center justify-between text-xs">
               <label className="flex items-center gap-2 text-slate-500">
                 <Checkbox />
@@ -482,7 +518,7 @@ function LoginScreen({
             <Button
               className="h-11 w-full bg-primary text-sm shadow-lg shadow-blue-200"
               onClick={login}
-              disabled={loading || !username || !password}
+              disabled={loading || !username || !password || (needsOtp && !otp)}
             >
               {loading ? '正在登录…' : '登录系统'}{' '}
               {loading ? (
@@ -575,7 +611,7 @@ function Sidebar({
             onClick={() => navigate('upload')}
           />
         )}
-        {user.role !== 'city_uploader' && (
+        {(user.role !== 'city_uploader' || user.bound_data_access) && (
           <NavItem
             icon={Table2}
             label="原始报表"
@@ -615,6 +651,17 @@ function Sidebar({
             )}
             {user.salary_analysis_access && <NavItem icon={Coins} label="装维薪酬分析" active={page === 'salary-analysis'} onClick={() => navigate('salary-analysis')} />}
           </>
+        )}
+        {(user.work_order_audit_access || user.account_change_audit_access) && (
+          <details open className="group mt-3">
+            <summary className="flex cursor-pointer list-none items-center gap-2 rounded-lg px-3 py-2 text-sm font-semibold text-slate-700 hover:bg-slate-50">
+              <ShieldAlert size={17}/>异常稽核 <ChevronDown className="ml-auto size-4 group-open:rotate-180"/>
+            </summary>
+            <div className="ml-3 border-l border-slate-200 pl-2">
+              {user.work_order_audit_access && <NavItem icon={ClipboardCheck} label="工单异常稽核" active={page==='work-order-audit'} onClick={()=>navigate('work-order-audit')}/>}
+              {user.account_change_audit_access && <NavItem icon={Fingerprint} label="账号变动异常稽核" active={page==='account-change-audit'} onClick={()=>navigate('account-change-audit')}/>}
+            </div>
+          </details>
         )}
         {!['viewer', 'city_uploader'].includes(user.role) && (
           <NavItem
@@ -917,6 +964,7 @@ function UserCenterDialog({
       clearPasswordForm();
       onOpenChange(false);
       flash('密码已重置，请使用新密码登录');
+      notifySessionEnded();
     } catch (reason) {
       setError(reason instanceof ApiError ? reason.message : '密码重置失败，请稍后重试');
     } finally {
@@ -1000,6 +1048,8 @@ function UserCenterDialog({
             )}
           </div>
         </div>
+
+        {open && user.role === 'admin' && <AdminAuthenticator />}
 
         <DialogFooter>
           <Button variant="outline" onClick={() => onOpenChange(false)}>关闭</Button>
@@ -1368,6 +1418,10 @@ function UploadScreen({
 
   const inspectFile = async (file?: File) => {
     if (!file) return;
+    if (file.size > MAX_IMPORT_FILE_BYTES) {
+      setError('单个导入文件不能超过 200 MB。');
+      return;
+    }
     setLoading(true);
     setError('');
     try {
@@ -3739,7 +3793,9 @@ function PayrollStatus({ status }: { status: string }) {
   return <Badge className={className}>{status}</Badge>;
 }
 
-function RawReportScreen({ flash }: { flash: (s: string) => void }) {
+function RawReportScreen({ flash, isAdmin, canExport }: {
+  flash: (s: string) => void; isAdmin: boolean; canExport: boolean;
+}) {
   const [query, setQuery] = useState('');
   const [status, setStatus] = useState('全部状态');
   const [hideOperator, setHideOperator] = useState(false);
@@ -3796,8 +3852,12 @@ function RawReportScreen({ flash }: { flash: (s: string) => void }) {
   const exportData = async () => {
     if (!tableId) return;
     try {
+      const filters = status === '超时' ? { 是否超时: '是' }
+        : status === '全部状态' ? {} : { 工单状态: status };
+      const params = new URLSearchParams({ search: query });
+      if (!isAdmin) params.set('filters', JSON.stringify(filters));
       await download(
-        `/datasets/${tableId}/export?search=${encodeURIComponent(query)}`,
+        `/datasets/${tableId}/export?${params}`,
         `${data?.table.name ?? '原始报表'}.xlsx`,
       );
       flash('Excel 导出完成');
@@ -3842,10 +3902,10 @@ function RawReportScreen({ flash }: { flash: (s: string) => void }) {
               <RefreshCw />
               刷新
             </Button>
-            <Button className="bg-primary" onClick={exportData}>
+            {canExport && <Button className="bg-primary" onClick={exportData}>
               <Download />
               导出 Excel
-            </Button>
+            </Button>}
           </>
         }
       />
@@ -4101,7 +4161,7 @@ function RelationsScreen({
                   <span className="text-sm font-medium">{table.name}</span>
                 </div>
                 <div className="mt-2 text-[11px] text-slate-400">
-                  {table.column_count} 个字段 · {table.row_count.toLocaleString('zh-CN')} 行
+                  {table.column_count} 个字段{table.row_count != null && ` · ${table.row_count.toLocaleString('zh-CN')} 行`}
                 </div>
               </button>
             ))}
@@ -5731,7 +5791,8 @@ function PermissionsScreen({ flash }: { flash: (s: string) => void }) {
     table_permissions: Array<Record<string, any>>;
     report_permissions: Array<Record<string, any>>;
     payroll_permissions: Array<Record<string, any>>;
-  }>({ table_permissions: [], report_permissions: [], payroll_permissions: [] });
+    full_table_ids: number[];
+  }>({ table_permissions: [], report_permissions: [], payroll_permissions: [], full_table_ids: [] });
   const [form, setForm] = useState({
     kind: 'user',
     username: '',
@@ -5746,6 +5807,9 @@ function PermissionsScreen({ flash }: { flash: (s: string) => void }) {
     can_export: 'no',
     cities: '',
     counties: '',
+    full_table: false,
+    bound_city: false,
+    bound_city_field: '',
     department_name: '',
   });
 
@@ -5880,10 +5944,12 @@ function PermissionsScreen({ flash }: { flash: (s: string) => void }) {
             department_id: Number(form.department_id),
             table_id: Number(form.table_id),
             enabled: true,
-            city_field: form.cities ? '地市' : null,
-            cities: form.cities.split(/[,，]/).map((v) => v.trim()).filter(Boolean),
-            county_field: form.counties ? '区县' : null,
-            counties: form.counties.split(/[,，]/).map((v) => v.trim()).filter(Boolean),
+            full_table: form.full_table,
+            bound_city: form.bound_city,
+            city_field: form.bound_city ? form.bound_city_field.trim() : !form.full_table && form.cities.trim() ? '地市' : null,
+            cities: form.full_table || form.bound_city ? [] : form.cities.split(/[,，]/).map((v) => v.trim()).filter(Boolean),
+            county_field: !form.full_table && !form.bound_city && form.counties.trim() ? '区县' : null,
+            counties: form.full_table || form.bound_city ? [] : form.counties.split(/[,，]/).map((v) => v.trim()).filter(Boolean),
           }),
         });
       }
@@ -5901,16 +5967,41 @@ function PermissionsScreen({ flash }: { flash: (s: string) => void }) {
   const tablePermissionRows = permissionData.table_permissions.map((row) => [
     row.table_name,
     row.department_name,
-    '允许',
-    `${(row.cities ?? []).join('、') || '全部地市'} / ${(row.counties ?? []).join('、') || '全部区县'}`,
-    '撤销',
+    row.scope_status === 'unconfigured' ? '待补充' : '允许',
+    row.scope_status === 'full' ? '已批准全表'
+      : row.scope_status === 'bound_city' ? '按账号绑定地市'
+      : row.scope_status === 'restricted'
+        ? `${row.cities.join('、')} / ${row.counties.join('、') || '授权地市全部区县'}`
+        : '缺少有效行级授权',
+    '编辑',
   ]);
+  const editTablePermission = (index: number) => {
+    const row = permissionData.table_permissions[index];
+    if (!row) return;
+    setForm({ ...form, department_id: String(row.department_id), table_id: String(row.table_id),
+      cities: row.cities.join('、').replaceAll('、', '，'), counties: row.counties.join('，'),
+      full_table: row.scope_status === 'full', bound_city: row.scope_status === 'bound_city',
+      bound_city_field: row.city_field ?? '' });
+    setOpen(true);
+  };
+  const revokeTablePermission = async (index: number) => {
+    const row = permissionData.table_permissions[index];
+    if (!row || !window.confirm(`撤销「${row.department_name}」对「${row.table_name}」的数据表权限？`)) return;
+    try {
+      await api('/admin/permissions/table', { method: 'PUT', body: JSON.stringify({
+        department_id: row.department_id, table_id: row.table_id, enabled: false,
+      }) });
+      loadPermissions();
+    } catch (error) {
+      flash(error instanceof ApiError ? error.message : '撤销权限失败');
+    }
+  };
   const rows = tab === 'users'
     ? users.map((row) => [row.display_name, row.username, row.department_name, roleName[row.role] ?? row.role, row.city ?? '--', row.status === 'active' ? '启用' : '停用', '编辑'])
     : tab === 'tables'
       ? tablePermissionRows
       : tab === 'rows'
-        ? permissionData.table_permissions.map((row) => [`${row.department_name}数据范围`, row.table_name, row.department_name, (row.cities ?? []).join('、') || '全部地市', (row.counties ?? []).join('、') || '全部区县', '编辑'])
+        ? permissionData.table_permissions.map((row) => [`${row.department_name}数据范围`, row.table_name, row.department_name, row.scope_status === 'full' ? '已批准全表' : row.scope_status === 'bound_city' ? '按账号绑定地市' : row.cities.join('、') || '待配置', row.scope_status === 'restricted' ? row.counties.join('、') || '授权地市全部区县' : '—', '编辑'])
         : tab === 'payroll'
           ? permissionData.payroll_permissions.map((row) => [row.display_name, row.username, row.department_name, '允许查看', row.can_export ? '允许导出' : '禁止导出', '撤销'])
           : permissionData.report_permissions.map((row) => [row.report_name, row.department_name, '已授权', '允许下钻', '允许导出', '撤销']);
@@ -5993,10 +6084,12 @@ function PermissionsScreen({ flash }: { flash: (s: string) => void }) {
           />
         </TabsContent>
         <TabsContent value="tables">
-          <PermissionTable headers={headers} rows={rows} loading={loading} flash={flash} />
+          <PermissionTable headers={headers} rows={rows} loading={loading} flash={flash}
+            onEdit={editTablePermission} onDelete={(index) => void revokeTablePermission(index)} />
         </TabsContent>
         <TabsContent value="rows">
-          <PermissionTable headers={headers} rows={rows} loading={loading} flash={flash} />
+          <PermissionTable headers={headers} rows={rows} loading={loading} flash={flash}
+            onEdit={editTablePermission} />
         </TabsContent>
         <TabsContent value="reports">
           <PermissionTable headers={headers} rows={rows} loading={loading} flash={flash} />
@@ -6045,7 +6138,41 @@ function PermissionsScreen({ flash }: { flash: (s: string) => void }) {
               <FormRow label="授权部门"><NativeSelect className="w-full" value={form.department_id} onChange={(e) => setForm({ ...form, department_id: e.target.value })}><NativeSelectOption value="">请选择部门</NativeSelectOption>{departments.map((department) => <NativeSelectOption key={department.id} value={department.id}>{department.name}</NativeSelectOption>)}</NativeSelect></FormRow>
             )}
             {(tab === 'tables' || tab === 'rows') && (
-              <><FormRow label="数据表"><NativeSelect className="w-full" value={form.table_id} onChange={(e) => setForm({ ...form, table_id: e.target.value })}><NativeSelectOption value="">请选择数据表</NativeSelectOption>{tables.map((table) => <NativeSelectOption key={table.id} value={table.id}>{table.name}</NativeSelectOption>)}</NativeSelect></FormRow><FormRow label="地市范围"><Input value={form.cities} onChange={(e) => setForm({ ...form, cities: e.target.value })} placeholder="留空表示全部；多个值用逗号分隔" /></FormRow><FormRow label="区县范围"><Input value={form.counties} onChange={(e) => setForm({ ...form, counties: e.target.value })} placeholder="留空表示全部；多个值用逗号分隔" /></FormRow></>
+              <>
+                <FormRow label="数据表">
+                  <NativeSelect className="w-full" value={form.table_id}
+                    onChange={(e) => setForm({ ...form, table_id: e.target.value, full_table: false, bound_city: false, bound_city_field: '' })}>
+                    <NativeSelectOption value="">请选择数据表</NativeSelectOption>
+                    {tables.map((table) => <NativeSelectOption key={table.id} value={table.id}>{table.name}</NativeSelectOption>)}
+                  </NativeSelect>
+                </FormRow>
+                {permissionData.full_table_ids?.includes(Number(form.table_id)) && (
+                  <label className="flex items-center gap-2">
+                    <input type="checkbox" checked={form.full_table}
+                      onChange={(e) => setForm({ ...form, full_table: e.target.checked, bound_city: false })} />
+                    授权读取已批准的说明类全表
+                  </label>
+                )}
+                {!form.full_table && <label className="flex items-center gap-2">
+                  <input type="checkbox" checked={form.bound_city}
+                    onChange={(e) => setForm({ ...form, bound_city: e.target.checked })} />
+                  按账号绑定地市授权
+                </label>}
+                {form.bound_city && <FormRow label="数据表地市字段">
+                  <Input value={form.bound_city_field} onChange={(e) => setForm({ ...form, bound_city_field: e.target.value })}
+                    placeholder="例如：绑定地市" />
+                </FormRow>}
+                {!form.full_table && !form.bound_city && <>
+                  <FormRow label="地市范围">
+                    <Input value={form.cities} onChange={(e) => setForm({ ...form, cities: e.target.value })}
+                      placeholder="必填，多个地市用逗号分隔" />
+                  </FormRow>
+                  <FormRow label="区县范围">
+                    <Input value={form.counties} onChange={(e) => setForm({ ...form, counties: e.target.value })}
+                      placeholder="选填，留空可访问授权地市的全部区县" />
+                  </FormRow>
+                </>}
+              </>
             )}
             {tab === 'reports' && (
               <FormRow label="已发布报表"><NativeSelect className="w-full" value={form.report_id} onChange={(e) => setForm({ ...form, report_id: e.target.value })}><NativeSelectOption value="">请选择报表</NativeSelectOption>{reports.filter((report) => report.status === 'published').map((report) => <NativeSelectOption key={report.id} value={report.id}>{report.name}</NativeSelectOption>)}</NativeSelect></FormRow>
@@ -6391,6 +6518,127 @@ function PermissionTable({
   );
 }
 
+type DataAccessEvent = {
+  id: number;
+  request_id: string;
+  created_at: string;
+  user_id: number | null;
+  role: string | null;
+  department_id: number | null;
+  operation: string;
+  object_id: string | null;
+  status: number;
+  phase: string;
+  row_count: number | null;
+  details: {
+    month?: string;
+    regions?: [string, string, string][];
+    sheets?: Record<string, number>;
+    object_counts?: Record<string, number>;
+    flags?: string[];
+    sent_bytes?: number;
+  };
+};
+
+function DataAccessLog() {
+  const [query, setQuery] = useState({ user: '', request: '' });
+  const [user, setUser] = useState('');
+  const [requestId, setRequestId] = useState('');
+  const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState(20);
+  const [revision, setRevision] = useState(0);
+  const [data, setData] = useState<{ rows: DataAccessEvent[]; total: number } | null>(null);
+  const [error, setError] = useState('');
+
+  useEffect(() => {
+    const controller = new AbortController();
+    const params = new URLSearchParams({ page: String(page), page_size: String(pageSize) });
+    if (query.user) params.set('user_id', query.user);
+    if (query.request) params.set('request_id', query.request);
+    api<{ rows: DataAccessEvent[]; total: number }>(`/admin/data-access/events?${params}`, {
+      signal: controller.signal, cache: 'no-store',
+    }).then((result) => {
+      if (!controller.signal.aborted) setData(result);
+    }).catch((reason) => {
+      if (!controller.signal.aborted) setError(reason instanceof ApiError ? reason.message : '访问审计读取失败');
+    });
+    return () => controller.abort();
+  }, [query, page, pageSize, revision]);
+
+  const phaseLabel: Record<string, string> = {
+    response: '读取', rejected: '未交付', generated: '已生成',
+    delivery_started: '开始传输', delivery_complete: '服务端传输结束',
+    delivery_interrupted: '传输中断', delivery_denied: '交付前拒绝',
+    approved: '临时额度获批', revoked: '临时额度撤销',
+  };
+  const filter = (nextUser: string, nextRequest: string) => {
+    setData(null);
+    setError('');
+    setPage(1);
+    setQuery({ user: nextUser.trim(), request: nextRequest.trim() });
+  };
+
+  return (
+    <Card className="border-0 bg-white ring-1 ring-slate-200/80">
+      <CardContent className="space-y-4">
+        <form className="flex flex-wrap items-center gap-2" onSubmit={(event) => {
+          event.preventDefault();
+          filter(user, requestId);
+        }}>
+          <Input className="w-40" aria-label="账号编号" placeholder="账号编号" inputMode="numeric"
+            pattern="[0-9]+" value={user} onChange={(event) => setUser(event.target.value)} />
+          <Input className="w-72" aria-label="请求编号" placeholder="请求编号"
+            pattern="[0-9a-f]{32}" value={requestId} onChange={(event) => setRequestId(event.target.value)} />
+          <Button type="submit" variant="outline">查询</Button>
+          <Button type="button" variant="ghost" onClick={() => { setError(''); setRevision((value) => value + 1); }}>刷新</Button>
+        </form>
+        {error && <p role="alert" className="text-sm text-red-700">{error}</p>}
+        <div className="overflow-x-auto">
+          <table className="data-table min-w-[960px]">
+            <thead><tr><th>时间</th><th>账号 / 部门</th><th>操作 / 请求编号</th><th>状态</th><th>行数</th><th>范围及用量</th></tr></thead>
+            <tbody>
+              {data?.rows.map((row) => {
+                const regions = row.details.regions?.map((region) => region.filter(Boolean).join(' ')) ?? [];
+                return (
+                  <tr key={row.id}>
+                    <td>{new Date(row.created_at).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai' })}</td>
+                    <td>{row.user_id ?? '—'} / {row.department_id ?? '—'}
+                      <div className="text-xs text-slate-500">{row.role}</div></td>
+                    <td>{row.operation}{row.object_id && ` #${row.object_id}`}
+                      <button type="button" className="block font-mono text-xs text-primary underline" onClick={() => {
+                        setRequestId(row.request_id);
+                        filter(user, row.request_id);
+                      }}>{row.request_id}</button></td>
+                    <td>{phaseLabel[row.phase] ?? row.phase} · {row.status}</td>
+                    <td>{row.row_count ?? '—'}</td>
+                    <td className="min-w-48">
+                      {row.details.month && <div>{row.details.month}</div>}
+                      {regions.length > 0 && <details>
+                        <summary className="cursor-pointer">{regions.length} 个地域月份组合</summary>
+                        <div className="max-h-40 overflow-y-auto text-xs">{regions.join('、')}</div>
+                      </details>}
+                      {Object.entries(row.details.sheets ?? {}).map(([name, count]) => (
+                        <div key={name} className="text-xs">{name} {count} 行</div>
+                      ))}
+                      {row.details.sent_bytes != null && <div>{row.details.sent_bytes.toLocaleString('zh-CN')} 字节</div>}
+                      {!!row.details.flags?.length && <div className="text-xs text-amber-700">{row.details.flags.join('、')}</div>}
+                    </td>
+                  </tr>
+                );
+              })}
+              {!data?.rows.length && <tr><td colSpan={6} className="text-center text-slate-500">
+                {data ? '暂无匹配记录' : error ? '读取失败' : '正在读取'}
+              </td></tr>}
+            </tbody>
+          </table>
+        </div>
+        <TablePagination page={page} pageSize={pageSize} total={data?.total ?? 0}
+          onPageChange={setPage} onPageSizeChange={(next) => { setPageSize(next); setPage(1); }} />
+      </CardContent>
+    </Card>
+  );
+}
+
 function SystemScreen({ flash }: { flash: (message: string) => void }) {
   const [tab, setTab] = useState('logs');
   const [logs, setLogs] = useState<Array<Record<string, unknown>>>([]);
@@ -6447,14 +6695,16 @@ function SystemScreen({ flash }: { flash: (message: string) => void }) {
     <>
       <PageHeader
         title="系统管理"
-        description="查看不可篡改的关键操作记录，并管理30天回收站"
+        description="查看操作和数据访问记录，管理30天回收站"
         actions={<Button variant="outline" onClick={load} disabled={loading}><RefreshCw />刷新</Button>}
       />
       <Tabs value={tab} onValueChange={(value) => setTab(value as string)}>
         <TabsList variant="line" className="mb-5">
           <TabsTrigger value="logs"><ListFilter />操作日志</TabsTrigger>
+          <TabsTrigger value="data-access"><ShieldAlert />数据访问审计</TabsTrigger>
           <TabsTrigger value="recycle"><Trash2 />回收站</TabsTrigger>
         </TabsList>
+        <TabsContent value="data-access"><DataAccessLog /></TabsContent>
         <TabsContent value="logs">
           <Card className="border-0 bg-white ring-1 ring-slate-200/80">
             <CardContent className="px-0">
