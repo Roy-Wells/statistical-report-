@@ -10,3 +10,6 @@ __pycache__/
 *.egg-info/
 .DS_Store
 wechat-feedback-mini/project.private.config.json
+codex
+outputs/**/*.tar.gz
+outputs/**/*.tar.gz.sha256

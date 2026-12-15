@@ -1,0 +1,475 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>账号变动异常稽核 · 交互原型</title>
+<style>
+:root{font-family:Inter,"PingFang SC","Microsoft YaHei",sans-serif;color:#15233b;background:#f3f6fb;--blue:#145cdb;--muted:#596d89;--line:#dfe7f2;--panel:#fff;--pale:#eef5ff}
+*{box-sizing:border-box}body{margin:0;font-size:14px}button,input,select{font:inherit}button,select{cursor:pointer}button:disabled{cursor:not-allowed;opacity:.45}button:focus-visible,input:focus-visible,select:focus-visible,summary:focus-visible{outline:3px solid #7aaeff;outline-offset:2px}
+.shell{display:grid;grid-template-columns:210px minmax(0,1fr);min-height:100vh}.side{background:#fff;border-right:1px solid var(--line);padding:24px 14px}.brand{display:flex;gap:11px;align-items:center;margin:0 4px 30px;font-weight:750;white-space:nowrap}.logo{display:grid;place-items:center;background:var(--blue);color:#fff;border-radius:10px;width:36px;height:36px;font-size:19px}.side details summary{cursor:pointer;padding:11px 8px;color:#314763;font-weight:700}.nav{display:block;width:100%;border:0;border-radius:8px;padding:12px 10px;text-align:left;color:var(--muted);background:transparent;margin-bottom:3px}.nav.active{background:var(--pale);color:var(--blue);font-weight:730}.nav[disabled]{opacity:.72}.layout{min-width:0}.top{min-height:62px;border-bottom:1px solid var(--line);background:#fff;display:flex;justify-content:space-between;align-items:center;padding:12px 27px;gap:10px}.top small{color:var(--muted)}.role{display:flex;align-items:center;gap:9px}
+.page{max-width:1600px;margin:auto;padding:24px 27px 36px}.header,.panel-title{display:flex;justify-content:space-between;align-items:flex-start;gap:12px;flex-wrap:wrap}h1{font-size:28px;margin:0 0 7px;letter-spacing:-.025em}h2{font-size:17px;margin:0}h3{font-size:15px;margin:0}p{line-height:1.55}.dim{color:var(--muted);margin:0;font-size:13px}.header .dim{margin-bottom:7px}.tabs{display:flex;gap:4px;margin:14px 0;border-bottom:1px solid var(--line);flex-wrap:wrap}.tab{border:0;border-bottom:2px solid transparent;background:none;padding:12px 14px;color:var(--muted);white-space:nowrap}.tab.on{border-color:var(--blue);font-weight:720;color:var(--blue)}.panel{border:1px solid var(--line);background:var(--panel);border-radius:12px;margin-bottom:15px;min-width:0}.pad{padding:17px 19px}.bar{display:flex;gap:8px;flex-wrap:wrap;align-items:center}.input{color:#1c3252;background:#fff;border:1px solid #cfdbeb;border-radius:7px;padding:8px 9px;min-height:36px;max-width:100%}.button{border:1px solid #d1dced;border-radius:7px;background:#fff;color:#294362;padding:8px 13px;min-height:36px;white-space:nowrap}.button:hover:not(:disabled){background:#f3f7fd}.primary{border-color:var(--blue);background:var(--blue);color:#fff}.primary:hover:not(:disabled){background:#104fbd}.link{border:0;background:transparent;padding:3px 0;color:var(--blue);font-weight:650;text-align:left}.link:hover{text-decoration:underline}
+.filters{display:grid;grid-template-columns:repeat(5,minmax(128px,1fr));gap:12px}.filters label,.field{display:grid;gap:5px;color:#344e70;font-weight:620;min-width:0}.filters input,.filters select{width:100%}.actions{display:flex;justify-content:space-between;flex-wrap:wrap;align-items:center;gap:8px;padding-top:13px}.badge{display:inline-block;padding:4px 8px;border-radius:999px;font-size:12px;font-weight:670;white-space:nowrap;color:#105b46;background:#e7f8f1}.badge.pending{color:#784608;background:#fff1d7}.badge.neutral{color:#355478;background:#ebf2fc}.cards{display:grid;grid-template-columns:repeat(4,minmax(125px,1fr));gap:12px;margin-bottom:15px}.card{padding:13px 16px;background:#fff;border:1px solid var(--line);border-radius:10px}.card span{display:block;color:var(--muted);font-size:12px}.card strong{display:block;font-size:25px;margin-top:3px;font-variant-numeric:tabular-nums}.card:last-child strong{color:#9d3e17}
+.panel-title{padding:15px 17px}.panel-title p{margin:4px 0 0}.table-wrap{overflow:auto;max-height:520px;border-top:1px solid var(--line)}table{border-collapse:separate;border-spacing:0;min-width:100%;font-size:13px;font-variant-numeric:tabular-nums}th,td{text-align:right;padding:10px 11px;white-space:nowrap;border-bottom:1px solid #edf1f7}th{position:sticky;top:0;background:#f4f7fc;color:#324a6b;z-index:2;font-weight:670}thead tr:nth-child(2) th{top:36px}thead tr:first-child th{height:36px}tbody tr:hover td{background:#f5f9ff}.area{position:sticky;left:0;text-align:left;background:#fff;z-index:1;min-width:110px}th.area{background:#f4f7fc;z-index:3}.em{color:#9d3e17;background:#fff7ed}.overall td{background:#eef5ff;font-weight:760}.overall .area{background:#eef5ff}td.txt,th.txt{text-align:left}.foot{padding:11px 17px}.empty{padding:43px 18px;text-align:center}.empty p{margin:6px 0 14px}.breadcrumb{display:flex;align-items:center;gap:8px;flex-wrap:wrap;color:var(--muted);margin:0 0 13px}.summary-box{display:grid;grid-template-columns:repeat(3,minmax(145px,1fr));gap:10px;margin:12px 0}.entry{border:1px solid var(--line);border-radius:9px;padding:12px;background:#f8fbff;overflow-wrap:anywhere}.entry label{display:block;font-size:12px;color:var(--muted);margin-bottom:4px}.source-grid{display:grid;grid-template-columns:repeat(3,minmax(150px,1fr));gap:12px}.source-box{border:1px dashed #b6ccec;background:#f7faff;border-radius:10px;padding:15px;display:grid;gap:11px;min-width:0}.source-box.drag{background:#e6f1ff;border-color:var(--blue)}.source-box h3,.source-box p{overflow-wrap:anywhere}.note{padding:11px 13px;border-radius:8px;background:#eef5ff;color:#294c7f;font-size:13px}.warn{background:#fff5e5;color:#75461e}.status-line{margin-top:12px}.pagination{justify-content:space-between;margin-top:12px}
+dialog{border:1px solid var(--line);width:min(700px,calc(100% - 32px));max-height:85vh;border-radius:12px;padding:0;color:#15233b;box-shadow:0 20px 75px #11284635}dialog::backdrop{background:#10244655}.modalbody{padding:17px 18px 20px}.details-row{border:1px solid var(--line);border-radius:8px;padding:10px 12px;margin:9px 0;background:#f8fbff}.details-row summary{cursor:pointer;font-weight:650}.details-row dl{display:grid;grid-template-columns:130px minmax(0,1fr);gap:6px;margin:10px 0}.details-row dt{color:var(--muted)}.details-row dd{margin:0;overflow-wrap:anywhere}#toast{position:fixed;bottom:19px;right:19px;z-index:9;background:#17345c;color:#fff;padding:10px 14px;border-radius:8px;max-width:calc(100vw - 38px);box-shadow:0 5px 25px #0c244e40}#toast:empty{display:none}progress{width:100%;height:10px;accent-color:var(--blue)}
+thead th[colspan]{text-align:center}
+@media(max-width:1050px){.shell{grid-template-columns:165px minmax(0,1fr)}.page,.top{padding-left:16px;padding-right:16px}.filters{grid-template-columns:repeat(3,minmax(110px,1fr))}}
+@media(max-width:690px){.shell{display:block}.side{padding:8px 14px;display:flex;align-items:center;gap:10px}.brand{margin:0}.side details{margin-left:auto}.side details summary{padding:6px}.side .nav:not(.active){display:none}.side .nav.active{padding:5px 8px}.top{padding:8px 12px}.top small{max-width:135px}.page{padding:15px 11px}.filters,.cards,.source-grid,.summary-box{grid-template-columns:repeat(2,minmax(0,1fr))}.source-grid .source-box:last-child{grid-column:1/-1}h1{font-size:23px}.pad{padding:13px}.tab{padding:9px 10px}.role select{max-width:146px}}
+</style>
+</head>
+<body>
+<div class="shell">
+  <aside class="side" aria-label="网站导航">
+    <div class="brand"><span class="logo" aria-hidden="true">▥</span><span>指标分析平台</span></div>
+    <details open><summary>异常稽核</summary>
+      <button class="nav" disabled title="现有模块，本原型聚焦新增功能">工单异常稽核</button>
+      <button class="nav active" data-action="view" data-value="report">账号变动异常稽核</button>
+    </details>
+  </aside>
+  <div class="layout">
+    <header class="top"><small>交互原型 · 模拟数据</small><label class="role">体验身份
+      <select class="input" id="role"><option value="admin">省级管理员</option><option value="city">南昌市填报员</option></select>
+    </label></header>
+    <main class="page" id="app"></main>
+  </div>
+</div>
+<dialog id="dialog" aria-labelledby="dialog-title"></dialog>
+<div id="toast" role="status"></div>
+<script>
+'use strict';
+const $ = (id) => document.getElementById(id);
+const h = (value) => String(value ?? '').replace(/[&<>"']/g, char => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[char]));
+const num = new Intl.NumberFormat('zh-CN');
+const pct = (a,b) => b ? (100*a/b).toFixed(1)+'%' : '—';
+const places = [
+  {city:'南昌市', counties:['东湖区','西湖区']},
+  {city:'九江市', counties:['浔阳区','濂溪区']},
+  {city:'上饶市', counties:['信州区','广信区']},
+];
+const sourceTypes = {changes:'账号变化表',before:'变更前机房信息表',after:'变更后机房信息表'};
+const reasons = {
+  offline:'疑似线下移机', drift:'疑似账号漂移', crosssn:'不同地市使用同一SN登陆（需重点核查）',
+  lost:'疑似终端遗失', all:'区域变化账号数', abnormal:'异常账号总数',
+};
+const categories = ['跨地市','同市跨区县','同市同区县'];
+const scopes = {};
+let sourceFiles = {};
+const importedMonths = new Set(['2026-11']);
+let job = null;
+let recordsCache = new Map();
+const storageKey = 'account-change-audit-prototype-v1';
+let memory;
+try { memory = JSON.parse(localStorage.getItem(storageKey)); } catch {}
+if (!memory || !Array.isArray(memory.results)) {
+  memory = {results:[{id:'AC-202611-V01', month:'2026-11', start:'2026-09', end:'2026-11', before:'10-25', after:'11-25', rule:'V1.0', version:1, date:'2026-12-15 09:30'}]};
+}
+const state = {
+  view:'report', role:'admin', city:'', county:'', indicator:'', query:'', page:1, size:10,
+  sort:'default', result:memory.results[0], filter:{month:'2026-11',start:'2026-09',end:'2026-11',before:'10-25',after:'11-25'},
+  upload:{month:'2026-11', beforeAt:'2026-10-25', afterAt:'2026-11-25'}
+};
+let toastTimer;
+function toast(message) {
+  $('toast').textContent = message;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => $('toast').textContent = '', 3200);
+}
+function save() {
+  try { localStorage.setItem(storageKey,JSON.stringify(memory)); } catch {}
+}
+function options(items, selected) {
+  return items.map(([value,label]) => '<option value="'+h(value)+'"'+(value===selected?' selected':'')+'>'+h(label)+'</option>').join('');
+}
+function fixture(result) {
+  if (recordsCache.has(result.id)) return recordsCache.get(result.id);
+  const rows = [];
+  places.forEach(({city,counties}, ci) => {
+    counties.forEach((county, di) => {
+      for (let j = 0; j < 14; j++) {
+        const k = ci*28+di*14+j;
+        const crosssn = ci<2 && di===0 && j<2;
+        const drift = crosssn || (j>=4 && j<=5+di);
+        const offline = j>=7 && j<=8+ci;
+        const lost = j===5 || j===12;
+        const kind = j===0 || j===7 ? 0 : j===4 || j===8 ? 1 : 2;
+        const prior = kind===0 ? places[(ci+1)%3].city : city;
+        const priorCounty = kind===0 ? places[(ci+1)%3].counties[0] : kind===1 ? counties[1-di] : county;
+        const serial = '1397600'+String(1100+k).padStart(4,'0');
+        rows.push({id:'ACD-'+String(k+1).padStart(4,'0'),serial,city,county,prior,priorCounty,kind,
+          beforeRoom:county+'接入机房 A',afterRoom:offline?county+'接入机房 B':county+'接入机房 A',
+          beforeIp:'192.0.2.'+(ci*12+di*4+1),afterIp:'192.0.2.'+(ci*12+di*4+(offline?2:1)),
+          beforeSn:lost?'DEMO-OLD-'+k:'DEMO-SRC-'+k,afterSn:crosssn?'DEMO-CROSS-'+j:drift?'DEMO-SHARED-'+ci+'-'+di:'DEMO-SN-'+k,
+          offline,drift,crosssn,lost,matched:j!==13,work:'DEMO-WO-'+String(k+1).padStart(4,'0')});
+      }
+    });
+  });
+  // A repeat observation in another reported city is retained and counted once provincially.
+  const repeated = {...rows[7],id:'ACD-0085',city:'九江市',county:'浔阳区',prior:'南昌市',priorCounty:'东湖区',
+    beforeRoom:'东湖区接入机房 A',afterRoom:'浔阳区接入机房 B',beforeIp:'192.0.2.1',afterIp:'192.0.2.14'};
+  rows.push(repeated);
+  recordsCache.set(result.id,rows);
+  return rows;
+}
+function allowedRows() {
+  if (!state.result) return [];
+  return fixture(state.result).filter(row=>state.role==='admin'||row.city==='南昌市');
+}
+function scopedRows(city=state.city, county=state.county) {
+  return allowedRows().filter(row=>(!city||row.city===city)&&(!county||row.county===county));
+}
+function anyHit(row) { return row.offline || row.drift || row.lost; }
+function countBy(rows,predicate) { return new Set(rows.filter(predicate).map(row=>row.serial)).size; }
+function classification(rows, metric) {
+  const priorities = new Map();
+  rows.filter(row=>row[metric]).forEach(row=>{
+    priorities.set(row.serial,Math.min(priorities.get(row.serial)??3,row.kind));
+  });
+  return priorities;
+}
+function groupStats(rows) {
+  const splits = {};
+  for (const metric of ['offline','drift']) {
+    const counts = [0,0,0];
+    classification(rows,metric).forEach(value=>counts[value]++);
+    splits[metric] = counts;
+  }
+  return {all:countBy(rows,()=>true),offline:countBy(rows,row=>row.offline),drift:countBy(rows,row=>row.drift),
+    crosssn:countBy(rows,row=>row.crosssn),lost:countBy(rows,row=>row.lost),abnormal:countBy(rows,anyHit),
+    matched:rows.filter(row=>row.matched).length, splits};
+}
+function mask(account) {
+  if (state.role==='admin') return account;
+  return /^\d{11}$/.test(account) ? account.slice(0,3)+'****'+account.slice(-4) : '****';
+}
+function key(result) {
+  return [result.month,result.start,result.end,result.before,result.after].join('|');
+}
+function go(view) {
+  closeDialog();
+  state.view=view;
+  if (view!=='report') state.indicator='';
+  render();
+}
+function showReport(result) {
+  closeDialog();
+  state.result=result;
+  if (result) {
+    const {month,start,end,before,after}=result;
+    state.filter={month,start,end,before,after};
+  }
+  state.view='report'; state.city=''; state.county=''; state.indicator=''; state.query=''; state.page=1;
+  render();
+}
+function field(name,label,html) { return '<label for="'+name+'">'+label+html+'</label>'; }
+function reportFilters() {
+  const f = state.filter;
+  const front=[['10-25','10月25日 · 机房 V1'],['09-25','9月25日 · 机房 V1']];
+  const back=[['11-25','11月25日 · 机房 V1'],['10-25','10月25日 · 机房 V1']];
+  return '<section class="panel pad" aria-label="数据组合"><div class="filters">'+
+    field('month','账号变化月份','<input class="input" type="month" id="month" value="'+h(f.month)+'">')+
+    field('start','工单起始月份','<input class="input" type="month" id="start" value="'+h(f.start)+'">')+
+    field('end','工单结束月份','<input class="input" type="month" id="end" value="'+h(f.end)+'">')+
+    field('before','变更前机房版本','<select id="before" class="input">'+options(front,f.before)+'</select>')+
+    field('after','变更后机房版本','<select id="after" class="input">'+options(back,f.after)+'</select>')+
+    '</div><div class="actions"><div class="bar">'+
+    (state.result?'<span class="badge">已发布</span><span class="dim">结果 '+h(state.result.id)+' · 规则 '+h(state.result.rule)+'</span>':'<span class="badge pending">当前组合暂无结果</span>')+
+    '</div><div class="bar"><button class="button" data-action="query">查询已有结果</button>'+
+    (state.role==='admin'?'<button class="button primary" data-action="run" '+(job?'disabled':'')+'>'+(state.result?'主动重算':'发起稽核')+'</button>':'')+
+    '</div></div>'+ (job?'<div class="status-line" role="status"><p class="dim" id="job-status">'+h(job.label)+'</p><progress value="'+job.progress+'" max="100"></progress></div>':'')+'</section>';
+}
+function cards(rows) {
+  const m=groupStats(rows);
+  return '<div class="cards">'+[
+    ['区域变化账号数',num.format(m.all)],['双侧机房匹配率',pct(m.matched,rows.length)],
+    ['异常账号数',num.format(m.abnormal)],['异常占比',pct(m.abnormal,m.all)]
+  ].map(([label,value])=>'<div class="card"><span>'+label+'</span><strong>'+value+'</strong></div>').join('')+'</div>';
+}
+function summaryRows() {
+  const rows = scopedRows();
+  const regions = new Map();
+  rows.forEach(row=>{
+    const name=state.city?row.county:row.city;
+    if(!regions.has(name)) regions.set(name,[]);
+    regions.get(name).push(row);
+  });
+  const result=[...regions].map(([name,items])=>({name,stats:groupStats(items),city:state.city||name,county:state.city?name:''}));
+  if(state.sort!=='default') result.sort((a,b)=>b.stats[state.sort]-a.stats[state.sort]);
+  return [{name:state.city?'本市合计':state.role==='admin'?'全省合计':'本地市合计',stats:groupStats(rows),
+    city:state.city,county:'',total:true},...result];
+}
+function tableCell(row,indicator,count,em=false) {
+  const label=reasons[indicator.split('-')[0]];
+  const id=[row.city,row.county,indicator,row.name].join('|');
+  return '<td'+(em?' class="em"':'')+'>'+(count?'<button class="link" data-action="indicator" data-value="'+h(id)+
+    '" aria-label="'+h(row.name+' '+label+' '+count+'个')+'">'+num.format(count)+'</button>':'0')+'</td>';
+}
+function reportTable() {
+  const rows=summaryRows();
+  return '<section class="panel"><div class="panel-title"><div><h2>'+ (state.city?h(state.city)+'区县汇总':'账号变动异常稽核统计')+
+    '</h2><p class="dim">按账号去重 · 各指标占比使用本地域全部有效变动账号</p></div><div class="bar">'+
+    '<label>排序 <select id="sort" class="input">'+options([['default','地域顺序'],['abnormal','异常总数降序'],['offline','疑似线下移机降序'],['drift','疑似账号漂移降序'],['lost','疑似终端遗失降序']],state.sort)+
+    '</select></label><button class="button" data-action="export">导出预览</button></div></div><div class="table-wrap"><table><thead>'+
+    '<tr><th rowspan="2" class="area">'+(state.city?'区县':'地市')+'</th><th rowspan="2">区域变化账号数</th><th colspan="5">疑似线下移机</th><th colspan="6">疑似账号漂移</th><th colspan="2">疑似终端遗失</th><th rowspan="2">异常账号总数</th><th rowspan="2">异常占比</th></tr>'+
+    '<tr><th>总量</th><th>跨地市</th><th>同市跨区县</th><th>同市同区县</th><th>占比</th><th>总量</th><th>跨地市</th><th>同市跨区县</th><th>同市同区县</th><th class="em" title="不同地市使用同一SN登陆（需重点核查）">跨地市共用 SN</th><th>占比</th><th>总量</th><th>占比</th></tr></thead><tbody>'+
+    rows.map(row=>{
+      const m=row.stats;
+      const area=row.total?h(row.name):'<button class="link" data-action="'+(state.city?'county':'city')+'" data-value="'+h(state.city?row.county:row.city)+'">'+h(row.name)+'</button>';
+      return '<tr'+(row.total?' class="overall"':'')+'><td class="area">'+area+'</td>'+tableCell(row,'all',m.all)+
+        tableCell(row,'offline',m.offline)+m.splits.offline.map((n,i)=>tableCell(row,'offline-'+i,n)).join('')+'<td>'+pct(m.offline,m.all)+'</td>'+
+        tableCell(row,'drift',m.drift)+m.splits.drift.map((n,i)=>tableCell(row,'drift-'+i,n)).join('')+
+        tableCell(row,'crosssn',m.crosssn,true)+'<td>'+pct(m.drift,m.all)+'</td>'+tableCell(row,'lost',m.lost)+'<td>'+pct(m.lost,m.all)+'</td>'+
+        tableCell(row,'abnormal',m.abnormal)+'<td>'+pct(m.abnormal,m.all)+'</td></tr>';
+    }).join('')+'</tbody></table></div><p class="dim foot">同一账号在多个迁入地可分别计入。全省合计重新去重，与地市相加可能不同。</p></section>';
+}
+function breadcrumb() {
+  if(!state.city&&!state.indicator) return '';
+  return '<div class="breadcrumb"><button class="link" data-action="province">'+(state.role==='admin'?'全省汇总':'本地市汇总')+'</button>'+
+    (state.city?' <span aria-hidden="true">›</span><button class="link" data-action="city" data-value="'+h(state.city)+'">'+h(state.city)+'</button>':'')+
+    (state.county?' <span aria-hidden="true">›</span><span>'+h(state.county)+'</span>':'')+
+    (state.indicator?' <span aria-hidden="true">›</span><span>账号明细</span>':'')+'</div>';
+}
+function recordGroups() {
+  const rows=scopedRows();
+  const [indicator,category]=state.indicator.split('-');
+  let candidate=rows.filter(row=>indicator==='all'||(indicator==='abnormal'?anyHit(row):row[indicator]));
+  if(category!==undefined) {
+    const priority=classification(rows,indicator);
+    candidate=candidate.filter(row=>priority.get(row.serial)===Number(category));
+  }
+  const byAccount=new Map();
+  for(const row of candidate) {
+    if(!byAccount.has(row.serial)) byAccount.set(row.serial,[]);
+    byAccount.get(row.serial).push(row);
+  }
+  const needle=state.query.trim().toLowerCase();
+  return [...byAccount.values()].filter(items=>!needle||items.some(row=>
+    [row.id,mask(row.serial),row.beforeRoom,row.afterRoom,row.county].some(v=>v.toLowerCase().includes(needle))));
+}
+function detailList() {
+  const groups=recordGroups();
+  const totalPages=Math.max(1,Math.ceil(groups.length/state.size));
+  state.page=Math.min(totalPages,state.page);
+  const [rule,category]=state.indicator.split('-');
+  const heading=reasons[rule]+(category!==undefined?' · '+categories[Number(category)]:'');
+  return '<section class="panel"><div class="panel-title"><div><h2>'+h(heading)+'</h2><p class="dim">共 '+num.format(groups.length)+
+    ' 个账号 · 点击明细查看变动和工单依据</p></div><button class="button" data-action="summary-back">返回上一级</button></div>'+
+    '<form id="search-form" class="bar pad" style="padding-top:0"><label for="search" class="dim">筛选账号</label><input class="input" id="search" placeholder="明细编号、账号显示值或机房" value="'+h(state.query)+'">'+
+    '<button class="button primary" type="submit">搜索</button><button class="button" type="button" data-action="clear-search">清空</button></form>'+
+    (groups.length?'<div class="table-wrap"><table><thead><tr><th class="txt">明细编号</th><th class="txt">宽带账号</th><th class="txt">变更后地市 / 区县</th>'+
+      '<th class="txt">变更后机房</th><th>命中记录</th><th>操作</th></tr></thead><tbody>'+
+      groups.slice((state.page-1)*state.size,state.page*state.size).map(items=>{
+        const row=items[0];
+        return '<tr><td class="txt">'+h(row.id)+'</td><td class="txt">'+h(mask(row.serial))+'</td><td class="txt">'+h(row.city+' / '+row.county)+
+          '</td><td class="txt">'+h(row.afterRoom)+'</td><td>'+items.length+'</td><td><button class="link" data-action="case" data-value="'+h(row.id)+
+          '">查看明细</button></td></tr>';
+      }).join('')+'</tbody></table></div>':'<div class="empty dim">当前筛选没有匹配明细。</div>')+
+    '<div class="bar pagination pad"><span class="dim">第 '+state.page+' / '+totalPages+' 页</span><div class="bar"><select id="size" class="input" aria-label="每页条数">'+
+    options([['10','10 条/页'],['20','20 条/页'],['50','50 条/页'],['100','100 条/页']],String(state.size))+
+    '</select><button class="button" data-action="previous" '+(state.page<=1?'disabled':'')+'>上一页</button><button class="button" data-action="next" '+
+    (state.page>=totalPages?'disabled':'')+'>下一页</button></div></div></section>';
+}
+function sourceView() {
+  if(state.role!=='admin') return '<section class="panel pad"><p>此操作由管理员完成。</p></section>';
+  return '<section class="panel pad"><h2>三类源表上传</h2><p class="dim" style="margin:6px 0 13px">支持 XLS、XLSX、CSV。原型仅模拟文件选择与校验，不读取文件内容。</p>'+
+    '<div class="filters" style="grid-template-columns:repeat(3,minmax(0,1fr));margin-bottom:14px">'+
+    field('source-month','账号变化月份','<input id="source-month" class="input" type="month" value="'+h(state.upload.month)+'">')+
+    field('before-at','变更前采集日期','<input id="before-at" class="input" type="date" value="'+h(state.upload.beforeAt)+'">')+
+    field('after-at','变更后采集日期','<input id="after-at" class="input" type="date" value="'+h(state.upload.afterAt)+'">')+'</div>'+
+    '<p class="dim status-line">采集日期统一按北京时间 00:00 处理。</p>'+
+    '<div class="source-grid">'+Object.entries(sourceTypes).map(([kind,title])=>{
+      const file=sourceFiles[kind];
+      return '<section class="source-box" data-drop="'+kind+'"><h3>'+title+'</h3><p class="dim">'+(file?h(file.name):'拖放一个文件到此处，或选择本地文件')+
+        '</p><input type="file" id="file-'+kind+'" accept=".xlsx,.xls,.csv" aria-label="选择'+title+'" class="input" style="width:100%">'+
+        (file?'<span class="badge'+(file.valid?'':' pending')+'">'+(file.valid?'扩展名已校验 · 待模拟导入':'格式不受支持')+'</span>':'')+'</section>';
+    }).join('')+'</div><div class="actions"><span class="dim">装移机工单直接调用已入库的原始明细。</span>'+
+    '<button class="button primary" data-action="import">模拟导入</button></div></section>'+
+    '<section class="panel pad"><h2>可用数据版本</h2><div class="summary-box">'+
+    '<div class="entry"><label>账号变化表</label>2026 年 11 月 · 版本 1</div>'+
+    '<div class="entry"><label>变更前 / 后机房版本</label>2026-10-25 / 2026-11-25</div>'+
+    '<div class="entry"><label>已入库装移机工单</label>2026 年 9 月至 11 月</div>'+
+    '</div></section>';
+}
+function historyView() {
+  return '<section class="panel"><div class="panel-title"><div><h2>历史稽核结果</h2><p class="dim">选择已发布版本可查看当时的结果。</p></div></div>'+
+    '<div class="table-wrap"><table><thead><tr><th class="txt">结果版本</th><th class="txt">账号变化月</th><th class="txt">工单归档范围</th>'+
+    '<th class="txt">机房版本</th><th class="txt">规则版本</th><th class="txt">发布时间</th><th>操作</th></tr></thead><tbody>'+
+    [...memory.results].reverse().map(r=>'<tr><td class="txt">'+h(r.id)+'</td><td class="txt">'+h(r.month)+'</td><td class="txt">'+h(r.start+' 至 '+r.end)+
+    '</td><td class="txt">'+h(r.before+' / '+r.after)+'</td><td class="txt">'+h(r.rule)+'</td><td class="txt">'+h(r.date)+
+    '</td><td><button class="link" data-action="history-open" data-value="'+h(r.id)+'">打开结果</button></td></tr>').join('')+
+    '</tbody></table></div></section>';
+}
+function rulesView() {
+  return '<section class="panel pad"><h2>稽核口径</h2>'+
+    '<p><strong>疑似线下移机</strong>　确认机房变化，且采集区间内未匹配到变更后地市的有效成功移机工单。</p>'+
+    '<p><strong>疑似账号漂移</strong>　同月全省比对变更后 SN，同一 SN 对应至少两个不同账号即命中；涉及多个变更后地市另列重点核查项。</p>'+
+    '<p><strong>疑似终端遗失</strong>　前后 SN 不同，观测区间内存在可比对的成功换机单，且所有合格工单的光猫 SN 均与变更后 SN 不一致。</p>'+
+    '<p><strong>统计单位</strong>　各指标按账号去重。同一账号在各迁入地分别统计，全省重新去重。三类异常占比以本地域全部有效账号为分母。</p>'+
+    '<p><strong>结果复用</strong>　按数据组合和规则版本保存。历史结果查询直接读取，重算由管理员主动发起。</p></section>';
+}
+function render() {
+  const tabs=[['report','稽核报表'],['sources','数据管理'],['history','历史结果'],['rules','口径说明']];
+  const head='<div class="header"><div><h1>账号变动异常稽核</h1><p class="dim">按月关联机房台账与原始装移机工单</p></div></div>'+
+    '<nav class="tabs" aria-label="功能页签">'+tabs.filter(([id])=>state.role==='admin'||id!=='sources').map(([id,title])=>
+      '<button class="tab'+(id===state.view?' on':'')+'" data-action="view" data-value="'+id+'"'+(id===state.view?' aria-current="page"':'')+'>'+title+'</button>').join('')+'</nav>';
+  let body;
+  if(state.view==='sources') body=sourceView();
+  else if(state.view==='history') body=historyView();
+  else if(state.view==='rules') body=rulesView();
+  else if(state.indicator) body=breadcrumb()+detailList();
+  else body=reportFilters()+breadcrumb()+(state.result?cards(scopedRows())+reportTable():
+    '<section class="panel empty"><h2>这组数据尚未计算</h2><p class="dim">选择已有组合可直接查询。管理员可用模拟数据发起稽核。</p></section>');
+  $('app').innerHTML=head+body;
+}
+function showDialog(title,body) {
+  const dialog=$('dialog');
+  dialog.innerHTML='<div class="panel-title"><h2 id="dialog-title">'+h(title)+'</h2><button class="button" data-action="close">关闭</button></div>'+
+    '<div class="modalbody">'+body+'</div>';
+  if(!dialog.open) dialog.showModal();
+}
+function closeDialog() { if($('dialog').open) $('dialog').close(); }
+function showCase(id) {
+  const items=recordGroups().find(rows=>rows[0].id===id);
+  if(!items) return;
+  const sample=items[0];
+  const admin=state.role==='admin';
+  const workFields=(r)=>[
+    ['前后地市与区县',r.prior+' '+r.priorCounty+' → '+r.city+' '+r.county],
+    ['前后机房',r.beforeRoom+' → '+r.afterRoom],
+    ['前后 OLT IP',admin?r.beforeIp+' → '+r.afterIp:'已脱敏'],
+    ['前后 SN',admin?r.beforeSn+' → '+r.afterSn:'已脱敏'],
+    ['本条命中',[r.offline?'疑似线下移机':'',r.drift?'疑似账号漂移':'',r.crosssn?'跨地市共用 SN':'',r.lost?'疑似终端遗失':''].filter(Boolean).join('、')||'暂无异常'],
+    ['可关联工单',r.offline?'未匹配到采集区间内的合格成功移机工单':r.lost?r.work+' · 安装成功 · 光猫 SN 比对不一致':r.work+' · 已关联示例工单'],
+    ['来源及依据','账号变化表示例.xlsx · 明细 · '+r.id+'；前后机房版本 '+state.result.before+' / '+state.result.after],
+  ];
+  showDialog('账号变动详情','<div class="summary-box"><div class="entry"><label>宽带账号</label>'+h(mask(sample.serial))+
+    '</div><div class="entry"><label>记录编号</label>'+h(id)+'</div><div class="entry"><label>命中或变动记录</label>'+items.length+' 条</div></div>'+
+    items.map(r=>'<details class="details-row" open><summary>变动记录 '+h(r.id)+'</summary><dl>'+
+      workFields(r).map(([name,value])=>'<dt>'+h(name)+'</dt><dd>'+h(value)+'</dd>').join('')+
+      '</dl></details>').join('')+(sample.crosssn?'<p class="note">后台按全省比对 SN，范围外账号及工单明细按权限限制。</p>':''));
+}
+function showExport() {
+  const region=state.county||state.city||(state.role==='admin'?'全省':'南昌市');
+  const sheets=state.role==='admin'?['地市汇总','区县汇总','异常账号明细','机房匹配异常','数据质量异常']:['地市汇总','区县汇总'];
+  showDialog('Excel 导出预览','<p class="dim">范围 '+h(region)+' · 月份 '+h(state.result.month)+'</p><div class="summary-box">'+
+    sheets.map(s=>'<div class="entry">'+s+'</div>').join('')+'</div><p class="note">原型展示导出工作表及权限。正式版本生成 Excel 文件。</p>');
+}
+function findResult() {
+  const lookup=key(state.filter);
+  return [...memory.results].reverse().find(result=>key(result)===lookup);
+}
+function runJob() {
+  if(job||state.role!=='admin') return;
+  const expected={...state.filter};
+  if(!expected.month||!expected.start||!expected.end||expected.start>expected.end) {
+    toast('请选择有效的账号变化月及工单起止月份'); return;
+  }
+  if(!importedMonths.has(expected.month)||expected.start<'2026-09'||expected.end>'2026-11') {
+    return toast('当前模拟数据缺少该账号变化月或所选工单月份');
+  }
+  const old=findResult();
+  if(state.result&&!window.confirm('为当前数据组合生成新的稽核结果？旧版本保留。')) return;
+  const phases=[['读取已入库的模拟工单',18],['匹配前后机房版本及 SN',43],['生成地市和区县汇总',73],['发布稽核结果',95]];
+  let i=0;
+  const next=()=>{
+    if(i<phases.length) {
+      job={label:phases[i][0],progress:phases[i][1]}; i++; render(); setTimeout(next,330); return;
+    }
+    const version=(old?.version||0)+1;
+    const seq=String(memory.results.length+1).padStart(2,'0');
+    const result={...expected,id:'AC-'+expected.month.replace('-','')+'-R'+seq,rule:'V1.0',version,
+      date:new Date().toLocaleString('zh-CN',{hour12:false})};
+    memory.results.push(result); save(); job=null;
+    if(state.view==='report'&&!state.indicator&&key(state.filter)===key(expected)) showReport(result);
+    else render();
+    toast('模拟稽核已发布，可在历史结果中查看');
+  };
+  next();
+}
+function uploadFile(kind,file) {
+  if(!file||state.role!=='admin') return;
+  sourceFiles[kind]={name:file.name,valid:/\.(xlsx|xls|csv)$/i.test(file.name)};
+  render();
+}
+document.addEventListener('click', event=>{
+  const control=event.target.closest('button[data-action]');
+  if(!control||control.disabled) return;
+  const {action,value}=control.dataset;
+  if(action==='view') return go(value);
+  if(action==='close') return closeDialog();
+  if(action==='export') return showExport();
+  if(action==='query') {
+    const result=findResult(); showReport(result||null);
+    if(result) toast('已直接读取已发布结果 '+result.id);
+    else toast('暂无相同组合的已发布结果');
+    return;
+  }
+  if(action==='run') return runJob();
+  if(action==='history-open') return showReport(memory.results.find(r=>r.id===value));
+  if(action==='case') return showCase(value);
+  if(action==='import') {
+    if(Object.keys(sourceTypes).some(k=>!sourceFiles[k]?.valid)) return toast('请选择三类符合格式要求的文件');
+    if(!state.upload.month||!state.upload.beforeAt||!state.upload.afterAt||state.upload.beforeAt>=state.upload.afterAt) {
+      return toast('请填写账号月份，并核对前后采集时间');
+    }
+    importedMonths.add(state.upload.month);
+    showDialog('模拟导入完成',Object.keys(sourceTypes).map(k=>'<div class="entry"><label>'+sourceTypes[k]+'</label>'+h(sourceFiles[k].name)+'</div>').join('')+
+      '<p class="note">这些文件仅用于体验上传，报表仍使用内置模拟数据。</p>');
+    return;
+  }
+  if(action==='province') Object.assign(state,{city:'',county:'',indicator:''});
+  if(action==='city') Object.assign(state,{city:value,county:'',indicator:''});
+  if(action==='county') {
+    scopes.back={city:state.city,county:''};
+    Object.assign(state,{county:value,indicator:'all',query:'',page:1});
+  }
+  if(action==='summary-back') {
+    Object.assign(state,scopes.back||{city:'',county:'',indicator:''}); state.indicator='';
+  }
+  if(action==='indicator') {
+    const [city,county,indicator]=value.split('|');
+    scopes.back={city:state.city,county:state.county};
+    Object.assign(state,{city,county,indicator,query:'',page:1});
+  }
+  if(action==='clear-search') Object.assign(state,{query:'',page:1});
+  if(action==='previous') state.page--;
+  if(action==='next') state.page++;
+  render();
+});
+document.addEventListener('change',event=>{
+  const {id,value,files}=event.target;
+  if(id==='role') {
+    state.role=value;
+    if(state.view==='sources'&&value!=='admin') state.view='report';
+    Object.assign(state,{city:'',county:'',indicator:'',query:'',page:1});
+  } else if(id==='sort') state.sort=value;
+  else if(id==='size') Object.assign(state,{size:Number(value),page:1});
+  else if(id in state.filter) {
+    if(state.filter[id]!==value) {
+      state.filter[id]=value;state.result=null;state.city='';state.county='';render();
+    }
+    return;
+  }
+  else if(id==='source-month') {state.upload.month=value;return;}
+  else if(id==='before-at') {state.upload.beforeAt=value;return;}
+  else if(id==='after-at') {state.upload.afterAt=value;return;}
+  else if(id.startsWith('file-')) {uploadFile(id.slice(5),files?.[0]);return;}
+  else return;
+  render();
+});
+document.addEventListener('submit',event=>{
+  if(event.target.id!=='search-form') return;
+  event.preventDefault();state.query=$('search').value;state.page=1;render();
+});
+document.addEventListener('dragover',event=>{
+  const target=event.target.closest('[data-drop]');
+  if(target){event.preventDefault();target.classList.add('drag');}
+});
+document.addEventListener('dragleave',event=>event.target.closest('[data-drop]')?.classList.remove('drag'));
+document.addEventListener('drop',event=>{
+  const target=event.target.closest('[data-drop]');
+  if(target){event.preventDefault();uploadFile(target.dataset.drop,event.dataTransfer.files[0]);}
+});
+render();
+</script>
+</body>
+</html>
