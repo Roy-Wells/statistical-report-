@@ -6,6 +6,7 @@ import json
 import re
 import sqlite3
 import uuid
+from dataclasses import asdict
 from datetime import date, datetime
 from pathlib import Path
 from typing import Any, Iterable, Iterator
@@ -15,8 +16,11 @@ import xlrd
 from fastapi import HTTPException, UploadFile
 from openpyxl import Workbook
 
-from .config import EXPORT_DIR, MAX_UPLOAD_BYTES, UPLOAD_DIR
-from .db import audit, connection, now_text
+from . import data_access
+from .config import MAX_UPLOAD_BYTES, UPLOAD_DIR
+from .data_scope import JIANGXI_CITIES, table_scope
+from .formula_engine import quote_identifier
+from .db import attach_work_order_registry, audit, connection, now_text
 
 
 ALLOWED_EXTENSIONS = {".xlsx", ".xls", ".csv"}
@@ -249,6 +253,8 @@ def import_upload(upload_id: str, sheets_config: list[dict[str, Any]], user: dic
             if existing and mode == "new":
                 table_name = f"{table_name}_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
                 existing = None
+            if existing and existing["physical_table"] == "work_order_audit_registry":
+                raise HTTPException(409, "请在工单异常稽核页面导入工单明细")
             if existing and mode == "create":
                 raise HTTPException(409, f"数据表“{table_name}”已存在，请选择覆盖、追加或更换名称")
             rows = iter_sheet_rows(Path(record["stored_path"]), sheet_name)
@@ -372,90 +378,137 @@ def accessible_table_clause(user: dict[str, Any]) -> tuple[str, list[Any]]:
     if user["role"] == "admin":
         return "1=1", []
     if user["role"] == "city_uploader":
-        return "0=1", []
+        return """EXISTS(SELECT 1 FROM table_permissions p JOIN row_permissions r
+            ON r.table_id=p.table_id AND r.department_id=p.department_id
+            WHERE p.table_id=t.id AND p.department_id=? AND r.bound_city=1)""", [user["department_id"]]
     return "EXISTS(SELECT 1 FROM table_permissions p WHERE p.table_id=t.id AND p.department_id=?)", [user["department_id"]]
+
+
+def has_bound_table_access(conn, user: dict[str, Any]) -> bool:
+    if user["role"] != "city_uploader" or user.get("city") not in JIANGXI_CITIES:
+        return False
+    clause, params = accessible_table_clause(user)
+    return conn.execute(f"SELECT 1 FROM data_tables t WHERE t.deleted_at IS NULL AND {clause} LIMIT 1", params).fetchone() is not None
 
 
 def list_tables(user: dict[str, Any]) -> list[dict[str, Any]]:
     clause, params = accessible_table_clause(user)
     with connection() as conn:
-        rows = conn.execute(f"SELECT t.*,d.name department_name,(SELECT display_name FROM table_fields WHERE id=t.unique_field_id) unique_field FROM data_tables t LEFT JOIN departments d ON d.id=t.owner_department_id WHERE t.deleted_at IS NULL AND {clause} ORDER BY t.updated_at DESC", params).fetchall()
-        return [dict(row) for row in rows]
+        rows = conn.execute(f"""SELECT t.*,d.name department_name,
+            (SELECT display_name FROM table_fields WHERE id=t.unique_field_id) unique_field
+            FROM data_tables t LEFT JOIN departments d ON d.id=t.owner_department_id
+            WHERE t.deleted_at IS NULL AND {clause} ORDER BY t.updated_at DESC""", params).fetchall()
+        visible = []
+        for table in rows:
+            fields = {row[0]: row[1] for row in conn.execute(
+                "SELECT display_name,internal_name FROM table_fields WHERE table_id=?", (table["id"],)
+            )}
+            try:
+                scope = table_scope(conn, table, user, fields)
+            except HTTPException as exc:
+                if exc.status_code != 403:
+                    raise
+                continue
+            visible.append({**dict(table), "row_count": None if scope.city_field else table["row_count"]})
+        return visible
+
+
+def table_data(conn, table_id, user, *, signature=None):
+    table = conn.execute("SELECT * FROM data_tables WHERE id=? AND deleted_at IS NULL", (table_id,)).fetchone()
+    if not table:
+        raise HTTPException(404, "数据表不存在")
+    fields = conn.execute("SELECT * FROM table_fields WHERE table_id=? ORDER BY ordinal", (table_id,)).fetchall()
+    field_map = {field["display_name"]: field["internal_name"] for field in fields}
+    scope = table_scope(conn, table, user, field_map)
+    audit_scope = {"table_id": table_id, "mode": scope.mode}
+    if scope.mode == "bound_city":
+        audit_scope["city"] = user["city"]
+    data_access.set_scope([table_id, table["physical_table"], asdict(scope), signature], audit_scope)
+    return table, fields, field_map, scope
 
 
 def get_table_detail(table_id: int, user: dict[str, Any]) -> dict[str, Any]:
     with connection() as conn:
-        table = conn.execute("SELECT * FROM data_tables WHERE id=? AND deleted_at IS NULL", (table_id,)).fetchone()
-        if not table:
-            raise HTTPException(404, "数据表不存在")
-        ensure_table_access(conn, table_id, user)
-        fields = [dict(row) for row in conn.execute("SELECT * FROM table_fields WHERE table_id=? ORDER BY ordinal", (table_id,))]
-        return {**dict(table), "fields": fields}
+        conn.execute("BEGIN")
+        table, fields, _, scope = table_data(conn, table_id, user)
+        data_access.returned(1)
+        return {**dict(table), "row_count": None if scope.city_field else table["row_count"],
+                "fields": [dict(row) for row in fields]}
 
 
 def ensure_table_access(conn: sqlite3.Connection, table_id: int, user: dict[str, Any]) -> None:
-    if user["role"] == "admin":
-        return
-    if user["role"] == "city_uploader":
-        raise HTTPException(403, "地市填报员只能访问本地市的装维薪酬模块")
-    allowed = conn.execute("SELECT 1 FROM table_permissions WHERE table_id=? AND department_id=?", (table_id, user["department_id"])).fetchone()
-    if not allowed:
-        raise HTTPException(403, "无权访问该数据表")
+    table_data(conn, table_id, user)
 
 
-def permission_where(conn: sqlite3.Connection, table_id: int, user: dict[str, Any], field_map: dict[str, str]) -> tuple[list[str], list[Any]]:
-    if user["role"] == "admin":
-        return [], []
-    rule = conn.execute("SELECT * FROM row_permissions WHERE table_id=? AND department_id=?", (table_id, user["department_id"])).fetchone()
-    if not rule:
-        return [], []
-    clauses: list[str] = []
-    params: list[Any] = []
-    for field_key, values_key in (("city_field", "cities_json"), ("county_field", "counties_json")):
-        display_name = rule[field_key]
-        values = json.loads(rule[values_key] or "[]")
-        if display_name and values and display_name in field_map:
-            placeholders = ",".join("?" for _ in values)
-            clauses.append(f'"{field_map[display_name]}" IN ({placeholders})')
-            params.extend(values)
-    return clauses, params
+def table_filters(scope, field_map, search, filters):
+    clauses, params = scope.conditions(field_map)
+    if search and field_map:
+        clauses.append("(" + " OR ".join(f"CAST({quote_identifier(field)} AS TEXT) LIKE ?"
+                                         for field in field_map.values()) + ")")
+        params.extend([f"%{search}%"] * len(field_map))
+    for name, value in (filters or {}).items():
+        if name not in field_map or value in (None, "", []):
+            continue
+        column = quote_identifier(field_map[name])
+        if isinstance(value, list):
+            placeholders = ",".join("?" for _ in value)
+            clauses.append(f"{column} IN ({placeholders})")
+            params.extend(value)
+        else:
+            clauses.append(f"CAST({column} AS TEXT) LIKE ?")
+            params.append(f"%{value}%")
+    return (" WHERE " + " AND ".join(clauses) if clauses else ""), params
 
 
-def query_rows(table_id: int, user: dict[str, Any], *, page: int = 1, page_size: int = 20, search: str = "", sort_by: str | None = None, sort_dir: str = "asc", filters: dict[str, Any] | None = None) -> dict[str, Any]:
+def audit_table_rows(table, rows, *, category="main"):
+    regions = []
+    objects = []
+    for row in rows:
+        month = str(row.get("归档月份") or row.get("归档时间") or "")[:7]
+        if not re.fullmatch(r"[0-9]{4}-[0-9]{2}", month):
+            month = ""
+        city, county = (str(row.get(name) or "") for name in ("地市", "区县"))
+        if not re.fullmatch(r"[\u4e00-\u9fff]{1,15}(市|县|区|旗)", city):
+            city = ""
+        if not re.fullmatch(r"[\u4e00-\u9fff]{1,15}(市|县|区|旗)", county):
+            county = ""
+        if month or city or county:
+            regions.append((month, city, county))
+        if table["physical_table"] == "work_order_audit_registry":
+            if row.get("工单流水号"):
+                objects.append((category, "work_order", row["工单流水号"]))
+        elif row.get("_row_id") is not None:
+            objects.append((category, f"dataset:{table['id']}", row["_row_id"]))
+    data_access.returned(len(rows), regions, objects)
+
+
+def query_rows(table_id: int, user: dict[str, Any], *, page: int = 1, page_size: int = 20,
+               search: str = "", sort_by: str | None = None, sort_dir: str = "asc",
+               filters: dict[str, Any] | None = None) -> dict[str, Any]:
     page = max(page, 1)
-    page_size = min(max(page_size, 1), 200)
+    page_size = min(max(page_size, 1), 100)
     with connection() as conn:
-        table = conn.execute("SELECT * FROM data_tables WHERE id=? AND deleted_at IS NULL", (table_id,)).fetchone()
-        if not table:
-            raise HTTPException(404, "数据表不存在")
-        ensure_table_access(conn, table_id, user)
-        fields = conn.execute("SELECT * FROM table_fields WHERE table_id=? ORDER BY ordinal", (table_id,)).fetchall()
-        field_map = {field["display_name"]: field["internal_name"] for field in fields}
-        clauses, params = permission_where(conn, table_id, user, field_map)
-        if search:
-            search_clauses = [f'CAST("{field["internal_name"]}" AS TEXT) LIKE ?' for field in fields]
-            clauses.append("(" + " OR ".join(search_clauses) + ")")
-            params.extend([f"%{search}%"] * len(fields))
-        for name, value in (filters or {}).items():
-            if name not in field_map or value in (None, "", []):
-                continue
-            internal = field_map[name]
-            if isinstance(value, list):
-                placeholders = ",".join("?" for _ in value)
-                clauses.append(f'"{internal}" IN ({placeholders})')
-                params.extend(value)
-            else:
-                clauses.append(f'CAST("{internal}" AS TEXT) LIKE ?')
-                params.append(f"%{value}%")
-        where = " WHERE " + " AND ".join(clauses) if clauses else ""
-        order = ""
+        conn.execute("BEGIN")
+        table, fields, field_map, scope = table_data(conn, table_id, user)
+        where, params = table_filters(scope, field_map, search, filters)
+        order = "_row_id"
         if sort_by and sort_by in field_map:
             direction = "DESC" if sort_dir.lower() == "desc" else "ASC"
-            order = f' ORDER BY "{field_map[sort_by]}" {direction}'
-        total = conn.execute(f'SELECT COUNT(*) FROM "{table["physical_table"]}"{where}', params).fetchone()[0]
-        selected = ",".join(f'"{field["internal_name"]}" AS "{field["display_name"]}"' for field in fields)
-        rows = conn.execute(f'SELECT _row_id,{selected} FROM "{table["physical_table"]}"{where}{order} LIMIT ? OFFSET ?', params + [page_size, (page - 1) * page_size]).fetchall()
-        return {"table": dict(table), "fields": [dict(field) for field in fields], "rows": [dict(row) for row in rows], "page": page, "page_size": page_size, "total": total, "total_pages": max(1, (total + page_size - 1) // page_size)}
+            order = f"{quote_identifier(field_map[sort_by])} {direction}, _row_id"
+        attach_work_order_registry(conn, table["physical_table"])
+        physical = quote_identifier(table["physical_table"])
+        total = conn.execute(f"SELECT COUNT(*) FROM {physical}{where}", params).fetchone()[0]
+        selected = "".join(f",{quote_identifier(internal)} AS {quote_identifier(name)}"
+                           for name, internal in field_map.items())
+        offset = min((page - 1) * page_size, total)
+        rows = [dict(row) for row in conn.execute(
+            f"SELECT _row_id{selected} FROM {physical}{where} ORDER BY {order} LIMIT ? OFFSET ?",
+            [*params, page_size, offset],
+        )]
+        audit_table_rows(table, rows)
+        visible_table = {**dict(table), "row_count": total if scope.city_field else table["row_count"]}
+        return {"table": visible_table, "fields": [dict(field) for field in fields], "rows": rows,
+                "page": page, "page_size": page_size, "total": total, "total_pages": max(1, (total + page_size - 1) // page_size)}
 
 
 def safe_excel_value(value: Any) -> Any:
@@ -464,39 +517,43 @@ def safe_excel_value(value: Any) -> Any:
     return value
 
 
-def export_table(table_id: int, user: dict[str, Any], search: str = "", filters: dict[str, Any] | None = None) -> Path:
-    data = query_rows(table_id, user, page=1, page_size=200, search=search, filters=filters)
-    # 导出不受页面大小限制，再按同一权限条件重新查询全部结果。
+def verify_table_scope(table_id: int, user: dict[str, Any]) -> None:
     with connection() as conn:
-        table = conn.execute("SELECT * FROM data_tables WHERE id=?", (table_id,)).fetchone()
-        fields = conn.execute("SELECT * FROM table_fields WHERE table_id=? ORDER BY ordinal", (table_id,)).fetchall()
-        field_map = {field["display_name"]: field["internal_name"] for field in fields}
-        clauses, params = permission_where(conn, table_id, user, field_map)
-        if search:
-            clauses.append("(" + " OR ".join(f'CAST("{field["internal_name"]}" AS TEXT) LIKE ?' for field in fields) + ")")
-            params.extend([f"%{search}%"] * len(fields))
-        for name, value in (filters or {}).items():
-            if name in field_map and value not in (None, "", []):
-                if isinstance(value, list):
-                    placeholders = ",".join("?" for _ in value)
-                    clauses.append(f'"{field_map[name]}" IN ({placeholders})')
-                    params.extend(value)
-                else:
-                    clauses.append(f'CAST("{field_map[name]}" AS TEXT) LIKE ?')
-                    params.append(f"%{value}%")
-        where = " WHERE " + " AND ".join(clauses) if clauses else ""
-        selected = ",".join(f'"{field["internal_name"]}" AS "{field["display_name"]}"' for field in fields)
-        rows = conn.execute(f'SELECT {selected} FROM "{table["physical_table"]}"{where}', params)
+        conn.execute("BEGIN")
+        table_data(conn, table_id, user)
+
+
+def export_table(table_id: int, user: dict[str, Any], search: str = "",
+                 filters: dict[str, Any] | None = None) -> tuple[Path, str]:
+    if user["role"] == "city_uploader":
+        raise HTTPException(403, "地市填报员可查看授权数据表")
+    with connection() as conn:
+        conn.execute("BEGIN")
+        table, _, field_map, scope = table_data(conn, table_id, user)
+        where, params = table_filters(scope, field_map, search, filters)
+        attach_work_order_registry(conn, table["physical_table"])
+        physical = quote_identifier(table["physical_table"])
+        cap = data_access.export_limit(user)
+        if cap is not None:
+            count = conn.execute(f"SELECT COUNT(*) FROM (SELECT 1 FROM {physical}{where} LIMIT ?)",
+                                 [*params, cap + 1]).fetchone()[0]
+            data_access.check_export_rows(count, cap)
+        selected = "".join(f",{quote_identifier(internal)} AS {quote_identifier(name)}"
+                           for name, internal in field_map.items())
+        records = conn.execute(f"SELECT _row_id{selected} FROM {physical}{where} ORDER BY _row_id", params)
         workbook = Workbook(write_only=True)
-        sheet = workbook.create_sheet(title=str(table["name"])[:31])
-        headers = [field["display_name"] for field in fields]
-        sheet.append(headers)
-        for row in rows:
-            sheet.append([safe_excel_value(row[name]) for name in headers])
-        path = EXPORT_DIR / f"{table['name']}-{uuid.uuid4().hex[:8]}.xlsx"
-        workbook.save(path)
-        audit(conn, user=user, action="dataset.export", object_type="data_table", object_id=table_id, summary=f"导出数据表 {table['name']}")
-        return path
+        sheet = workbook.create_sheet(title=re.sub(r"[\\*?:/\[\]]", "_", table["name"])[:31])
+        sheet.append(list(field_map))
+        count = 0
+        while batch := records.fetchmany(400):
+            audit_table_rows(table, [dict(row) for row in batch])
+            for row in batch:
+                sheet.append([safe_excel_value(row[name]) for name in field_map])
+            count += len(batch)
+        data_access.returned(count)
+        if event := data_access.state.get():
+            event.sheets[sheet.title] = count
+        return data_access.save_workbook(workbook), f"{table['name']}-{uuid.uuid4().hex[:8]}.xlsx"
 
 
 def distinct_values(
@@ -507,30 +564,25 @@ def distinct_values(
     parent_value: str | None = None,
 ) -> list[Any]:
     with connection() as conn:
-        table = conn.execute(
-            "SELECT * FROM data_tables WHERE id=? AND deleted_at IS NULL", (table_id,)
-        ).fetchone()
-        if not table:
-            raise HTTPException(404, "数据表不存在")
-        ensure_table_access(conn, table_id, user)
-        fields = conn.execute(
-            "SELECT display_name,internal_name FROM table_fields WHERE table_id=?",
-            (table_id,),
-        ).fetchall()
-        field_map = {row["display_name"]: row["internal_name"] for row in fields}
+        conn.execute("BEGIN")
+        table, _, field_map, scope = table_data(conn, table_id, user)
         if field_name not in field_map:
             raise HTTPException(422, f"字段“{field_name}”不存在")
-        clauses, params = permission_where(conn, table_id, user, field_map)
+        clauses, params = scope.conditions(field_map)
         if parent_field and parent_value:
             if parent_field not in field_map:
                 raise HTTPException(422, f"父级字段“{parent_field}”不存在")
-            clauses.append(f'"{field_map[parent_field]}"=?')
+            clauses.append(f"{quote_identifier(field_map[parent_field])}=?")
             params.append(parent_value)
-        column = f'"{field_map[field_name]}"'
+        column = quote_identifier(field_map[field_name])
         clauses.extend([f"{column} IS NOT NULL", f"TRIM(CAST({column} AS TEXT)) != ''"])
         where = " WHERE " + " AND ".join(clauses)
+        attach_work_order_registry(conn,table["physical_table"])
         rows = conn.execute(
-            f'SELECT DISTINCT {column} value FROM "{table["physical_table"]}"{where} ORDER BY value LIMIT 500',
+            f"SELECT DISTINCT {column} value FROM {quote_identifier(table['physical_table'])}{where} ORDER BY value LIMIT 500",
             params,
         ).fetchall()
+        data_access.returned(len(rows), objects=(
+            ("candidate", f"dataset:{table_id}:{field_name}", row["value"]) for row in rows
+        ))
         return [row["value"] for row in rows]
