@@ -1638,7 +1638,7 @@ def restore_item(item_id: int, request: Request, user: dict[str, Any] = Depends(
 
 
 @app.get("/api/ai/config")
-def get_ai_config(user: dict[str, Any] = Depends(current_user)) -> dict[str, Any] | None:
+def get_ai_config(user: dict[str, Any] = Depends(require_roles("admin", "designer", "cutover_auditor"))) -> dict[str, Any] | None:
     with connection() as conn:
         row = conn.execute("SELECT * FROM ai_configs WHERE user_id=?", (user["id"],)).fetchone()
         if not row:
@@ -1647,7 +1647,7 @@ def get_ai_config(user: dict[str, Any] = Depends(current_user)) -> dict[str, Any
 
 
 @app.put("/api/ai/config")
-def set_ai_config(payload: AIConfigPayload, request: Request, user: dict[str, Any] = Depends(current_user)) -> dict[str, Any]:
+def set_ai_config(payload: AIConfigPayload, request: Request, user: dict[str, Any] = Depends(require_roles("admin", "designer", "cutover_auditor"))) -> dict[str, Any]:
     if not payload.base_url.startswith(("https://", "http://localhost", "http://127.0.0.1")):
         raise HTTPException(422, "API 地址必须使用 HTTPS；本地地址可以使用 HTTP")
     with connection() as conn:
