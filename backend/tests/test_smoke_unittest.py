@@ -1060,6 +1060,82 @@ class PlatformSmokeTests(unittest.TestCase):
         self.assertEqual(city_sheet.max_row, 2)
         self.assertEqual(city_sheet.cell(2, 2).value, "赣州市")
 
+    def test_payroll_submission_downloads_mask_every_phone_for_non_admins(self) -> None:
+        uploader = self.payroll_headers()
+        phone = "13800138000"
+        workbook = load_workbook(BytesIO(self.payroll_file(month="203310")))
+        # The archive must not ship hidden copies of the submitted phone column.
+        shadow = workbook.create_sheet("旧备份")
+        shadow.sheet_state = "hidden"
+        shadow["A1"] = phone
+        source = BytesIO()
+        workbook.save(source)
+        uploaded = self.client.post(
+            "/api/payroll/audit", headers=uploader, data={"month": "203310"},
+            files={"file": ("薪酬含隐藏表.xlsx", source.getvalue())},
+        )
+        self.assertEqual(uploaded.status_code, 200, uploaded.text)
+        self.assertEqual(uploaded.json()["status"], "passed", uploaded.text)
+        entry = uploaded.json()["submission_id"]
+        base = "/api/payroll/submissions"
+        path = f"{base}/{entry}/download"
+        batch_path = base + "/batch-download"
+        export_path = base + "/export?month=203310"
+
+        def verify_masked(content, sheet_name):
+            with zipfile.ZipFile(BytesIO(content)) as file:
+                self.assertTrue(all(phone.encode() not in file.read(name) for name in file.namelist()))
+            exported = load_workbook(BytesIO(content), read_only=True, data_only=True)
+            self.assertEqual(exported.sheetnames, [sheet_name])
+            sheet = exported[sheet_name]
+            self.assertEqual(sheet["F2"].value, "***********")
+            self.assertEqual(sheet["D2"].value, "张三")
+            self.assertEqual(sheet["AA2"].value, 1270)
+            exported.close()
+
+        users = self.client.get("/api/admin/users", headers=self.headers).json()
+        viewer = next(user for user in users if user["username"] == "viewer")
+        login = self.client.post("/api/auth/login", json={"username": "viewer", "password": TEST_PASSWORD})
+        self.assertEqual(login.status_code, 200)
+        viewer_headers = {"Authorization": f"Bearer {login.json()['access_token']}"}
+        self.assertEqual(self.client.get(path, headers=viewer_headers).status_code, 403)
+        permission = self.client.put(
+            "/api/admin/permissions/payroll", headers=self.headers,
+            json={"user_id": viewer["id"], "can_export": True},
+        )
+        self.assertEqual(permission.status_code, 200)
+        for headers in (uploader, viewer_headers):
+            downloaded = self.client.get(path, headers=headers)
+            self.assertEqual(downloaded.status_code, 200)
+            self.assertEqual(downloaded.headers["cache-control"], "private, no-store")
+            verify_masked(downloaded.content, "Sheet1")
+            batch = self.client.post(batch_path, headers=headers, json={"ids": [entry]})
+            self.assertEqual(batch.status_code, 200)
+            with zipfile.ZipFile(BytesIO(batch.content)) as archive:
+                self.assertEqual(len(archive.namelist()), 1)
+                verify_masked(archive.read(archive.namelist()[0]), "Sheet1")
+            exported = self.client.get(export_path, headers=headers)
+            self.assertEqual(exported.status_code, 200)
+            verify_masked(exported.content, "装维薪酬明细")
+            data = self.client.get("/api/payroll/records?month=203310", headers=headers).json()
+            self.assertEqual(data["rows"][0]["手机号"], "***********")
+        self.assertEqual(self.client.put(
+            "/api/admin/permissions/payroll", headers=self.headers,
+            json={"user_id": viewer["id"], "enabled": False},
+        ).status_code, 200)
+
+        original = self.client.get(path, headers=self.headers)
+        self.assertEqual(original.status_code, 200)
+        self.assertEqual(original.content, source.getvalue())
+        batch = self.client.post(batch_path, headers=self.headers, json={"ids": [entry]})
+        with zipfile.ZipFile(BytesIO(batch.content)) as archive:
+            self.assertEqual(archive.read(archive.namelist()[0]), source.getvalue())
+        exported = self.client.get(export_path, headers=self.headers)
+        self.assertEqual(exported.status_code, 200)
+        admin_book = load_workbook(BytesIO(exported.content), read_only=True, data_only=True)
+        self.assertEqual(admin_book["装维薪酬明细"]["F2"].value, phone)
+        admin_book.close()
+
     def test_feedback_closed_loop_and_city_scope(self) -> None:
         users_resp = self.client.get("/api/admin/users", headers=self.headers)
         department_id = users_resp.json()[0]["department_id"]

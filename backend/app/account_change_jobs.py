@@ -23,7 +23,7 @@ CREATE TABLE IF NOT EXISTS account_change_jobs(
     id INTEGER PRIMARY KEY, kind TEXT NOT NULL, job_key TEXT NOT NULL, payload TEXT NOT NULL,
     filename TEXT NOT NULL, file_key TEXT NOT NULL, created_by INTEGER NOT NULL, ip TEXT,
     status TEXT NOT NULL, stage TEXT NOT NULL, created_at TEXT NOT NULL,
-    finished_at TEXT, result TEXT, error TEXT
+    finished_at TEXT, result TEXT, error TEXT, dismissed_at TEXT
 );
 CREATE UNIQUE INDEX IF NOT EXISTS ac_jobs_active ON account_change_jobs(kind,job_key)
     WHERE status IN ('queued','running');
@@ -102,14 +102,47 @@ def request_export(params, user, ip):
     return job
 
 
-def list_jobs(user):
+def _visible_jobs(user):
     condition = "(kind='export' AND created_by=?)"
     if user["role"] == "admin":
         condition += " OR kind IN ('upload','run')"
+    return f"dismissed_at IS NULL AND ({condition})"
+
+
+def list_jobs(user):
     with db.connection() as conn:
-        rows = conn.execute(f"""SELECT * FROM account_change_jobs WHERE {condition}
+        rows = conn.execute(f"""SELECT * FROM account_change_jobs WHERE {_visible_jobs(user)}
             ORDER BY status IN ('queued','running') DESC,id DESC LIMIT 30""",(user["id"],))
         return [public(row) for row in rows]
+
+
+def dismiss_jobs(user, ip, job_id=None):
+    conditions = _visible_jobs(user)
+    args = [user["id"]]
+    if job_id is not None:
+        conditions += " AND id=?"
+        args.append(job_id)
+    with db.connection() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        if job_id is not None:
+            job = conn.execute(f"SELECT status FROM account_change_jobs WHERE {conditions}", args).fetchone()
+            if job is None:
+                raise HTTPException(404, "未找到可删除的后台任务")
+            if job["status"] not in {"succeeded", "failed"}:
+                raise HTTPException(409, "任务正在等待或执行，结束后才能删除")
+        dismissed = conn.execute(f"""UPDATE account_change_jobs SET dismissed_at=?
+            WHERE {conditions} AND status IN ('succeeded','failed') RETURNING id,kind""",
+            (db.now_text(), *args)).fetchall()
+        if dismissed:
+            db.audit(conn, user=user, action="account_change.jobs.dismiss", object_type="account_change_job",
+                     object_id=job_id, ip_address=ip, summary=f"从后台任务移除 {len(dismissed)} 条已结束记录")
+    for row in dismissed:
+        if row["kind"] == "export":
+            try:
+                (directory(db.DB_PATH) / f"export-{row['id']}.xlsx").unlink(missing_ok=True)
+            except OSError:
+                log.exception("Unable to remove dismissed account-change export id=%s", row["id"])
+    return {"removed": len(dismissed)}
 
 
 def _scope_matches(scope, payload, user):
@@ -120,7 +153,7 @@ def deliver(job_id, user):
     scope = audit.user_scope(user)
     with db.connection() as conn:
         job = conn.execute("""SELECT * FROM account_change_jobs WHERE id=? AND created_by=? AND kind='export'
-                           AND status='succeeded'""",(job_id,user["id"])).fetchone()
+                           AND status='succeeded' AND dismissed_at IS NULL""",(job_id,user["id"])).fetchone()
     if not job:
         raise HTTPException(404,"未找到当前账号的可下载结果")
     payload = json.loads(job["payload"])
@@ -151,6 +184,10 @@ def deliver(job_id, user):
         current = audit.user_scope(user)
         if not _scope_matches(current,payload,user):
             raise HTTPException(403,"导出后权限已变化")
+        with db.connection() as conn:
+            if not conn.execute("SELECT 1 FROM account_change_jobs WHERE id=? AND dismissed_at IS NULL",
+                                (job_id,)).fetchone():
+                raise HTTPException(404, "导出文件已删除，请重新发起导出")
         with audit.connect() as conn:
             audit.result_row(conn,payload["params"]["result_id"],current)
 
@@ -163,6 +200,9 @@ class Worker:
         self.stopped = threading.Event()
         with db.connection(path=platform) as conn:
             conn.executescript(SCHEMA)
+            conn.execute("BEGIN IMMEDIATE")
+            if "dismissed_at" not in {column["name"] for column in conn.execute("PRAGMA table_info(account_change_jobs)")}:
+                conn.execute("ALTER TABLE account_change_jobs ADD COLUMN dismissed_at TEXT")
             left = conn.execute("SELECT file_key FROM account_change_jobs WHERE kind='upload' AND status IN ('succeeded','failed')")
             for job in left:
                 if job["file_key"]:

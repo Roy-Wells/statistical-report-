@@ -85,6 +85,7 @@ EMPLOYMENT_STATUSES = {"实习期", "在职", "离职"}
 COUNT_COLUMNS = range(12, 16)
 MONEY_COLUMNS = range(16, 28)
 TOLERANCE = Decimal("0.01")
+PHONE_FIELD = "手机号"
 
 
 def _header_key(value: Any) -> str:
@@ -797,7 +798,71 @@ def delete_submissions(submission_ids: list[str], user: dict[str, Any]) -> dict[
     return {"success": True, "deleted_count": len(found_ids)}
 
 
-def get_submission_file(user: dict[str, Any], submission_id: str) -> Path:
+def _visible_payroll_data(data_json: str, user: dict[str, Any]) -> dict[str, Any]:
+    data = json.loads(data_json)
+    if user["role"] != "admin" and not _blank(data.get(PHONE_FIELD)):
+        data[PHONE_FIELD] = "***********"
+    return data
+
+
+def _payroll_workbook(rows, user: dict[str, Any], *, sheet_name: str) -> Workbook:
+    workbook = Workbook()
+    sheet = workbook.active
+    sheet.title = sheet_name
+    sheet.append(PAYROLL_HEADERS)
+    for row_index, row in enumerate(rows, start=2):
+        data = _visible_payroll_data(row["data_json"], user)
+        values = []
+        for header in PAYROLL_HEADERS:
+            value = data.get(header)
+            if header in {"入职时间", "离职时间（非必填）"} and value:
+                try:
+                    value = date.fromisoformat(str(value)[:10])
+                except ValueError:
+                    pass
+            values.append(value)
+        sheet.append(values)
+        cells = sheet[row_index]
+        for cell in cells:
+            if isinstance(cell.value, str):
+                cell.data_type = "s"
+        for index in (0, 4, 5):
+            cells[index].number_format = "@"
+        for index in (10, 11):
+            cells[index].number_format = "yyyy/mm/dd"
+        for index in COUNT_COLUMNS:
+            cells[index].number_format = "#,##0"
+        for index in MONEY_COLUMNS:
+            cells[index].number_format = "#,##0.00"
+    if sheet.max_row == 1:
+        raise HTTPException(422, "当前筛选结果没有可汇总的有效薪酬明细")
+    header_fill = PatternFill("solid", fgColor="1677FF")
+    for cell in sheet[1]:
+        cell.fill = header_fill
+        cell.font = Font(color="FFFFFF", bold=True)
+        cell.alignment = Alignment(horizontal="center", vertical="center")
+    sheet.freeze_panes = "A2"
+    sheet.auto_filter.ref = f"A1:AB{sheet.max_row}"
+    sheet.sheet_view.showGridLines = False
+    sheet.row_dimensions[1].height = 28
+    widths = [12, 12, 14, 12, 18, 16, 18, 16, 14, 14, 14, 18] + [20] * 16
+    for index, width in enumerate(widths, start=1):
+        sheet.column_dimensions[chr(64 + index) if index <= 26 else f"A{chr(64 + index - 26)}"].width = width
+    return workbook
+
+
+def _submission_workbook(conn, user: dict[str, Any], submission_id: str) -> Workbook:
+    # Rebuild from validated data so hidden tabs, comments and cached data from
+    # the submitted file cannot carry the original phone number into the download.
+    rows = conn.execute("SELECT data_json FROM payroll_records WHERE submission_id=? ORDER BY id", (submission_id,))
+    return _payroll_workbook(rows, user, sheet_name="Sheet1")
+
+
+def _masked_filename(city: str, month: str) -> str:
+    return f"{city}_{month}_装维薪酬明细_手机号脱敏.xlsx"
+
+
+def prepare_submission_download(user: dict[str, Any], submission_id: str) -> tuple[Path, str, bool]:
     require_payroll_access(user, export=True)
     with connection() as conn:
         row = conn.execute(
@@ -812,7 +877,16 @@ def get_submission_file(user: dict[str, Any], submission_id: str) -> Path:
         path = Path(row["original_path"])
         if not path.exists():
             raise HTTPException(404, "当前有效附件不存在")
-        return path
+        if user["role"] == "admin":
+            return path, path.name, False
+        workbook = _submission_workbook(conn, user, submission_id)
+    output_path = PAYROLL_TEMP_DIR / f"payroll_masked_{uuid.uuid4().hex}.xlsx"
+    try:
+        workbook.save(output_path)
+    except BaseException:
+        output_path.unlink(missing_ok=True)
+        raise
+    return output_path, _masked_filename(row["city"], row["month"]), True
 
 
 def build_submission_archive(
@@ -853,16 +927,25 @@ def build_submission_archive(
         archive_name = f"装维薪酬批量下载_{datetime.now().strftime('%Y%m%d_%H%M%S')}.zip"
         archive_path = PAYROLL_TEMP_DIR / f"payroll_batch_{uuid.uuid4().hex}.zip"
         used_names: set[str] = set()
-        with zipfile.ZipFile(archive_path, "w", zipfile.ZIP_DEFLATED) as archive:
-            for row in ordered_rows:
-                original_name = Path(row["original_filename"]).name
-                entry_name = f"{row['city']}_{row['month']}_{original_name}"
-                if entry_name in used_names:
-                    stem = Path(entry_name).stem
-                    suffix = Path(entry_name).suffix
-                    entry_name = f"{stem}_{row['id'][:8]}{suffix}"
-                used_names.add(entry_name)
-                archive.write(Path(row["original_path"]), arcname=entry_name)
+        try:
+            with zipfile.ZipFile(archive_path, "w", zipfile.ZIP_DEFLATED) as archive:
+                for row in ordered_rows:
+                    original_name = Path(row["original_filename"]).name
+                    entry_name = (f"{row['city']}_{row['month']}_{original_name}" if user["role"] == "admin"
+                                  else _masked_filename(row["city"], row["month"]))
+                    if entry_name in used_names:
+                        stem = Path(entry_name).stem
+                        suffix = Path(entry_name).suffix
+                        entry_name = f"{stem}_{row['id'][:8]}{suffix}"
+                    used_names.add(entry_name)
+                    if user["role"] == "admin":
+                        archive.write(Path(row["original_path"]), arcname=entry_name)
+                    else:
+                        with archive.open(entry_name, "w") as destination:
+                            _submission_workbook(conn, user, row["id"]).save(destination)
+        except BaseException:
+            archive_path.unlink(missing_ok=True)
+            raise
         audit(
             conn,
             user=user,
@@ -901,48 +984,7 @@ def export_filtered_records(
                 ORDER BY r.month,r.city,r.id""",
             current_ids,
         ).fetchall()
-        if not rows:
-            raise HTTPException(422, "当前筛选结果没有可汇总的有效薪酬明细")
-
-        workbook = Workbook()
-        sheet = workbook.active
-        sheet.title = "装维薪酬明细"
-        sheet.append(PAYROLL_HEADERS)
-        for row in rows:
-            data = json.loads(row["data_json"])
-            values: list[Any] = []
-            for header in PAYROLL_HEADERS:
-                value = data.get(header)
-                if header in {"入职时间", "离职时间（非必填）"} and value:
-                    try:
-                        value = date.fromisoformat(str(value)[:10])
-                    except ValueError:
-                        pass
-                values.append(value)
-            sheet.append(values)
-
-        header_fill = PatternFill("solid", fgColor="1677FF")
-        for cell in sheet[1]:
-            cell.fill = header_fill
-            cell.font = Font(color="FFFFFF", bold=True)
-            cell.alignment = Alignment(horizontal="center", vertical="center")
-        sheet.freeze_panes = "A2"
-        sheet.auto_filter.ref = f"A1:AB{sheet.max_row}"
-        sheet.sheet_view.showGridLines = False
-        sheet.row_dimensions[1].height = 28
-        widths = [12, 12, 14, 12, 18, 16, 18, 16, 14, 14, 14, 18] + [20] * 16
-        for index, width in enumerate(widths, start=1):
-            sheet.column_dimensions[chr(64 + index) if index <= 26 else f"A{chr(64 + index - 26)}"].width = width
-        for row_index in range(2, sheet.max_row + 1):
-            sheet.cell(row_index, 1).number_format = "@"
-            sheet.cell(row_index, 5).number_format = "@"
-            sheet.cell(row_index, 6).number_format = "@"
-            for column in (11, 12):
-                sheet.cell(row_index, column).number_format = "yyyy/mm/dd"
-            for column in range(13, 17):
-                sheet.cell(row_index, column).number_format = "#,##0"
-            for column in range(17, 29):
-                sheet.cell(row_index, column).number_format = "#,##0.00"
+        workbook = _payroll_workbook(rows, user, sheet_name="装维薪酬明细")
 
         scope = user.get("city") if user["role"] == "city_uploader" else city
         scope_label = scope or "全省"
@@ -1033,7 +1075,7 @@ def list_records(
         ).fetchall()
         return {
             "headers": PAYROLL_HEADERS,
-            "rows": [{"_row_id": row["id"], **json.loads(row["data_json"])} for row in rows],
+            "rows": [{"_row_id": row["id"], **_visible_payroll_data(row["data_json"], user)} for row in rows],
             "page": page,
             "page_size": page_size,
             "total": total,

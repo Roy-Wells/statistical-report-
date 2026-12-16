@@ -67,7 +67,7 @@ from .payroll_service import (
     build_submission_archive,
     export_filtered_records,
     get_result_file,
-    get_submission_file,
+    prepare_submission_download,
     list_records as list_payroll_records,
     list_submissions as list_payroll_submissions,
     delete_submissions as delete_payroll_submissions,
@@ -637,6 +637,18 @@ def account_change_job_list(user=Depends(current_user)):
     return jobs
 
 
+@protected.delete("/api/account-change-audit/jobs")
+def account_change_clear_jobs(request: Request,user=Depends(current_user)):
+    account_change_audit.user_scope(user)
+    return account_change_jobs.dismiss_jobs(user,client_ip(request))
+
+
+@protected.delete("/api/account-change-audit/jobs/{job_id}")
+def account_change_remove_job(job_id: int,request: Request,user=Depends(current_user)):
+    account_change_audit.user_scope(user)
+    return account_change_jobs.dismiss_jobs(user,client_ip(request),job_id)
+
+
 @protected.get("/api/account-change-audit/results")
 def account_change_history(month: str="",page: int=Query(1,ge=1,le=10000),size: int=Query(20,ge=1,le=100),
                            user=Depends(current_user)):
@@ -1050,6 +1062,7 @@ def payroll_submissions_batch_download(
         path,
         filename=filename,
         media_type="application/zip",
+        headers={"Cache-Control": "private, no-store"},
         background=background_tasks,
     )
 
@@ -1073,6 +1086,7 @@ def payroll_submissions_export(
         path,
         filename=filename,
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Cache-Control": "private, no-store"},
         background=background_tasks,
     )
 
@@ -1080,13 +1094,17 @@ def payroll_submissions_export(
 @app.get("/api/payroll/submissions/{submission_id}/download")
 def payroll_submission_download(
     submission_id: str,
+    background_tasks: BackgroundTasks,
     user: dict[str, Any] = Depends(current_user),
 ) -> FileResponse:
-    path = get_submission_file(user, submission_id)
+    path, filename, temporary = prepare_submission_download(user, submission_id)
+    if temporary:
+        background_tasks.add_task(path.unlink, missing_ok=True)
     return FileResponse(
         path,
-        filename=path.name,
-        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        filename=filename,
+        headers={"Cache-Control": "private, no-store"},
+        background=background_tasks,
     )
 
 

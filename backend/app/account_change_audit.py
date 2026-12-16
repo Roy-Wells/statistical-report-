@@ -661,6 +661,10 @@ def mask(account):
     return account[:3] + "****" + account[-4:] if re.fullmatch(r"[0-9]{11}", account) else "****"
 
 
+def mask_asset(value):
+    return "****" if value else ""
+
+
 MASK_SQL = """CASE WHEN LENGTH(c.account)=11 AND c.account NOT GLOB '*[^0-9]*'
                            THEN SUBSTR(c.account,1,3)||'****'||SUBSTR(c.account,-4) ELSE '****' END"""
 
@@ -690,11 +694,16 @@ def _candidate_sql(scope, result_id, city, county, metric, keyword):
         tests.append("g.level=?")
         parameters.append(level)
     if keyword:
-        account = "c.account" if scope.mode == "admin" else f"({MASK_SQL})"
+        admin = scope.mode == "admin"
+        account = "c.account" if admin else f"({MASK_SQL})"
+        room_search = (" OR instr(lower(c.room_before),lower(?))>0"
+                       " OR instr(lower(c.room_after),lower(?))>0") if admin else ""
         tests.append(f"""EXISTS (SELECT 1 FROM candidate c WHERE c.account=g.account AND (
-            instr(lower({account}),lower(?))>0 OR instr(lower(c.room_before),lower(?))>0
-            OR instr(lower(c.room_after),lower(?))>0 OR CAST(c.row_id AS TEXT)=?))""")
-        parameters.extend((keyword, keyword, keyword, keyword.removeprefix("AC-")))
+            instr(lower({account}),lower(?))>0{room_search} OR CAST(c.row_id AS TEXT)=?))""")
+        parameters.append(keyword)
+        if admin:
+            parameters.extend((keyword, keyword))
+        parameters.append(keyword.removeprefix("AC-"))
     return combined, " AND ".join(tests), parameters
 
 
@@ -709,8 +718,8 @@ def listing(user, result_id, metric, city, county, keyword, page, size):
                             ORDER BY g.first_id LIMIT ? OFFSET ?""", (*args, size, (page-1)*size)).fetchall()
     month = json.loads(row["manifest"])["month"]
     _observe(rows, month)
-    return {"total": total, "rows": [
-        {**dict(r), "account": r["account"] if scope.mode=="admin" else mask(r["account"])} for r in rows
+    return {"total": total, "rows": [dict(r) for r in rows] if scope.mode == "admin" else [
+        {**dict(r), "account": mask(r["account"]), "room_after": mask_asset(r["room_after"])} for r in rows
     ]}
 
 
@@ -745,14 +754,17 @@ def detail(user, result_id, row_id, city, county, page, size, order_page):
         for r in rows:
             raw = json.loads(r["raw"])
             if not admin:
-                raw = {k: mask(v) if k=="account" else "****" if k in {"before_sn","after_sn","before_ip","after_ip"}
-                       and identifier(v) else v for k, v in raw.items()}
+                raw["account"] = mask(raw["account"])
+                for key in ("before_sn", "after_sn", "before_ip", "after_ip"):
+                    raw[key] = mask_asset(raw.get(key))
             hits = conn.execute("SELECT rule,detail FROM ac_hit WHERE result_id=? AND row_id=? ORDER BY rule",
                                 (result_id, r["row_id"])).fetchall()
             problems = conn.execute("SELECT kind,reason FROM ac_quality WHERE result_id=? AND row_id=?",
                                     (result_id, r["row_id"])).fetchall()
-            records.append({**{k: r[k] for k in ("row_id","city","county","level","room_before","room_after",
-                             "match_before","match_after","room_decision")}, "raw": raw,
+            records.append({**{k: r[k] for k in ("row_id","city","county","level","match_before",
+                                                "match_after","room_decision")}, "raw": raw,
+                            "room_before": r["room_before"] if admin else mask_asset(r["room_before"]),
+                            "room_after": r["room_after"] if admin else mask_asset(r["room_after"]),
                             "review": json.loads(r["review"]) if admin else {},
                             "sources": _origins(conn, r["row_id"], admin),
                             "room_sources": {side: _origins(conn, r[f"{side}_room_id"], admin)

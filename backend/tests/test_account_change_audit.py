@@ -2,6 +2,7 @@ import csv
 import io
 import os
 import secrets
+import sqlite3
 import tempfile
 import time
 import unittest
@@ -190,11 +191,20 @@ class AccountChangeAuditTests(unittest.TestCase):
         self.assertEqual(self.get(prefix+"/summary",viewer,city="九江市")["rows"],[])
         hit = self.get(prefix+"/hits",viewer,metric="offline")["rows"][0]
         self.assertEqual(hit["account"],"139****0001")
+        self.assertEqual(hit["room_after"],"****")
         details = self.get(prefix+f"/hits/{hit['row_id']}",viewer)
         content = str(details)
-        for value in (A,"192.0.2.1","192.0.2.2","A0","A1","A-PREV"):
+        for value in (A,"192.0.2.1","192.0.2.2","南昌甲","南昌乙","A0","A1","A-PREV"):
             self.assertNotIn(value,content)
+        record = details["records"][0]
+        self.assertEqual((record["room_before"], record["room_after"]), ("****", "****"))
+        self.assertEqual((record["raw"]["before_ip"], record["raw"]["after_ip"]), ("****", "****"))
         self.assertEqual(self.get(prefix+"/hits",viewer,metric="all",keyword=A)["total"],0)
+        self.assertEqual(self.get(prefix+"/hits",viewer,metric="all",keyword="南昌乙")["total"],0)
+        self.assertGreater(self.get(prefix+"/hits",metric="all",keyword="南昌乙")["total"],0)
+        admin_details = self.get(prefix+f"/hits/{hit['row_id']}")["records"][0]
+        self.assertEqual((admin_details["room_before"], admin_details["room_after"]), ("南昌甲", "南昌乙"))
+        self.assertEqual(admin_details["raw"]["after_ip"], "192.0.2.2")
         self.assertEqual(self.client.post(BASE+"/exports",headers=viewer,json={"result_id":result,"kind":"hits"}).status_code,403)
         task = self.client.post(BASE+"/exports",headers=viewer,json={"result_id":result,"kind":"summary"})
         self.assertEqual(task.status_code,202,task.text)
@@ -206,5 +216,44 @@ class AccountChangeAuditTests(unittest.TestCase):
         self.assertNotIn("九江市",[c for r in wb["地市汇总"].values for c in r])
         wb.close()
         self.assertEqual(self.client.get(BASE+f"/exports/{delivered['id']}/download",headers=self.admin).status_code,404)
+        # Admin exports read the published summary snapshots even for a county selection.
+        with patch("app.account_change_audit._statistics", side_effect=AssertionError("unexpected recompute")):
+            task = self.client.post(BASE+"/exports",headers=self.admin,json={
+                "result_id":result,"kind":"summary","city":"南昌市","county":"东湖区",
+            })
+            self.assertEqual(task.status_code,202,task.text)
+            job = self.wait_for(task.json()["id"])
+            file = self.client.get(BASE+f"/exports/{job['id']}/download",headers=self.admin)
+            self.assertEqual(file.status_code,200)
+        with io.BytesIO(file.content) as content:
+            wb = load_workbook(content, read_only=True)
+            self.assertEqual(wb.sheetnames, ["导出说明","地市汇总","区县汇总","异常账号明细"])
+            city_rows = list(wb["地市汇总"].values)
+            county_rows = list(wb["区县汇总"].values)
+            detail_rows = list(wb["异常账号明细"].values)
+            self.assertEqual([row[:2] for row in city_rows[1:]], [("南昌市",None),("范围合计","东湖区")])
+            self.assertEqual([row[:2] for row in county_rows[1:]], [("南昌市","东湖区"),("范围合计","东湖区")])
+            self.assertEqual(city_rows[1][2:], county_rows[1][2:])
+            self.assertEqual(len({row[1] for row in detail_rows[1:]}), city_rows[1][13])
+            self.assertIn(A, {row[1] for row in detail_rows[1:]})
+            wb.close()
         nonstandard = next(row for row in self.get(prefix+"/hits",metric="lost")["rows"] if row["account"]==C)
         self.assertEqual(self.client.get(BASE+prefix+f"/hits/{nonstandard['row_id']}",headers=viewer).status_code,404)
+        admin_job = job["id"]
+        viewer_job = delivered["id"]
+        self.assertEqual(self.client.delete(BASE+f"/jobs/{admin_job}",headers=viewer).status_code,404)
+        self.assertEqual(self.client.delete(BASE+f"/jobs/{viewer_job}",headers=self.admin).status_code,404)
+        cleared = self.client.delete(BASE+f"/jobs/{viewer_job}",headers=viewer)
+        self.assertEqual(cleared.json(), {"removed": 1})
+        self.assertEqual(self.client.get(BASE+f"/exports/{viewer_job}/download",headers=viewer).status_code,404)
+        self.assertFalse((db.DB_PATH.parent/"account-change-jobs"/f"export-{viewer_job}.xlsx").exists())
+        with sqlite3.connect(db.DB_PATH.with_name("work-order-worker-lock.db")) as lease:
+            lease.execute("BEGIN IMMEDIATE")
+            queued = self.client.post(BASE+"/exports",headers=viewer,json={"result_id":result}).json()
+            self.assertEqual(self.client.delete(BASE+f'/jobs/{queued["id"]}',headers=viewer).status_code,409)
+            self.assertEqual(self.client.delete(BASE+"/jobs",headers=viewer).json(), {"removed": 0})
+        self.wait_for(queued["id"],headers=viewer)
+        self.assertGreater(self.client.delete(BASE+"/jobs",headers=self.admin).json()["removed"],0)
+        self.assertEqual(self.get("/jobs"), [])
+        self.assertIn(queued["id"], {item["id"] for item in self.get("/jobs",viewer)})
+        self.assertEqual(self.get(prefix+"/summary")["total"]["accounts"],4)

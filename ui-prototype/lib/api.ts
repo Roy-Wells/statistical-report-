@@ -236,6 +236,9 @@ export async function download(
   const link = document.createElement('a');
   link.href = url;
   link.download = name;
+  document.body.appendChild(link);
   link.click();
-  URL.revokeObjectURL(url);
+  link.remove();
+  // Give Safari time to begin reading the blob after the synthetic click.
+  window.setTimeout(() => URL.revokeObjectURL(url), 30_000);
 }

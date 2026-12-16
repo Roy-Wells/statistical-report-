@@ -60,15 +60,34 @@ def verify_kind(scope, kind):
         raise HTTPException(403, "只有管理员可导出稽核明细")
 
 
-def _summary_sheet(workbook, conn, args, scope, title, label):
+def _summary_rows(conn, args, scope, group):
+    result_id, city, county = (args[key] for key in ("result_id", "city", "county"))
+    if scope.mode != "admin" or (county and not city):
+        return audit._statistics(conn, result_id, scope, city, county, group=group)
+    where, values = audit.clauses(scope, city, county if group != "city" else "")
+    geography = {
+        "city": "city<>'' AND county=''",
+        "county": "city<>'' AND county<>''",
+        "": "city=? AND county=?",
+    }
+    if group == "city" and county:
+        # A city row for a county filter must use that county's counts.
+        return [{**row, "county": ""} for row in _summary_rows(conn, args, scope, "county")]
+    if not group:
+        where, values = "1=1", [city, county]
+    rows = conn.execute(f"""SELECT data FROM ac_summary
+        WHERE result_id=? AND {where} AND {geography[group]} ORDER BY city,county""", (result_id, *values))
+    return [json.loads(row[0]) for row in rows]
+
+
+def _summary_sheet(workbook, conn, args, scope, title, label, total):
     columns = ("accounts", "offline", "offline0", "offline1", "offline2", "drift", "drift0", "drift1",
                "drift2", "crosssn", "lost", "abnormal")
     headers = ("地市", "区县", "区域变化账号数", "疑似线下移机", "移机跨地市", "移机同市跨区县",
                "移机同市同区县", "疑似账号漂移", "漂移跨地市", "漂移同市跨区县", "漂移同市同区县",
                "不同地市使用同一SN登陆", "疑似终端遗失", "异常账号总数", "移机占比", "漂移占比", "遗失占比", "总异常占比")
-    rows = audit._statistics(conn, args["result_id"], scope, args["city"], args["county"], group=label)
+    rows = _summary_rows(conn, args, scope, label)
     sheet = Sheet(workbook,title,headers)
-    total = audit._statistics(conn, args["result_id"], scope, args["city"], args["county"])
     result = [*rows, *({**r,"city": "范围合计"} for r in total)]
     for row in result:
         rates = [f"{row[k]/row['accounts']:.2%}" if row["accounts"] else "—"
@@ -95,8 +114,13 @@ def make_file(args, user, scope, path, platform, progress):
         title.finish()
         progress("生成工作簿")
         if args["kind"] == "summary":
-            count += _summary_sheet(workbook,conn,args,scope,"地市汇总","city")
-            count += _summary_sheet(workbook,conn,args,scope,"区县汇总","county")
+            total = _summary_rows(conn, args, scope, "")
+            count += _summary_sheet(workbook,conn,args,scope,"地市汇总","city",total)
+            count += _summary_sheet(workbook,conn,args,scope,"区县汇总","county",total)
+            if scope.mode == "admin":
+                progress("写入异常账号明细")
+                count += _details(workbook, conn, {**args, "metric": "abnormal", "keyword": ""}, scope,
+                                  include_orders=False)
         elif args["kind"] == "hits":
             count = _details(workbook,conn,args,scope)
         else:
@@ -105,16 +129,16 @@ def make_file(args, user, scope, path, platform, progress):
     return count
 
 
-def _details(workbook, conn, args, scope):
+def _details(workbook, conn, args, scope, *, include_orders=True):
     common, where, params = audit._candidate_sql(scope,args["result_id"],args["city"],args["county"],
                                                args["metric"],args["keyword"])
     fields = ("account","before_city","before_county","before_ip","before_sn","city","county","after_ip","after_sn")
     sheet = Sheet(workbook,"异常账号明细",["明细编号",*(audit.CHANGES[k][0] for k in fields),
                   "变更前机房","变更后机房","命中指标","判定依据","变动来源"])
     orders = Sheet(workbook,"关联工单",["地市","区县","账号","工单流水号","归档月份","类型","产品","订单类型",
-                   "业务类型","安装结果","光猫编号","所用时间字段","所用时间","原始来源"])
+                   "业务类型","安装结果","光猫编号","所用时间字段","所用时间","原始来源"]) if include_orders else None
     count = 0
-    rows = conn.execute(f"""{common} SELECT c.*,r.raw,g.level AS account_level FROM grouped g
+    rows = conn.execute(f"""{common} SELECT c.*,r.raw FROM grouped g
         JOIN candidate c USING(account) JOIN ac_row r ON r.id=c.row_id WHERE {where} ORDER BY c.row_id""", params)
     exported = set()
     for row in rows:
@@ -126,7 +150,7 @@ def _details(workbook, conn, args, scope):
                     audit.dump(audit._origins(conn,row["row_id"],True))])
         count += 1
         identity = (row["account"],row["city"])
-        if identity not in exported:
+        if orders is not None and identity not in exported:
             exported.add(identity)
             for item in conn.execute("""SELECT raw FROM ac_order WHERE result_id=? AND account=? AND city=?
                                      ORDER BY order_id""", (args["result_id"],*identity)):
@@ -136,7 +160,8 @@ def _details(workbook, conn, args, scope):
                               "time_field","used_time")),audit.dump(evidence["sources"])])
                 count += 1
     sheet.finish()
-    orders.finish()
+    if orders is not None:
+        orders.finish()
     return count
 
 

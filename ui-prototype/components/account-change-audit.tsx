@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useState, type ReactNode } from 'react';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { ArrowLeft, ClipboardCheck, Download, UploadCloud } from 'lucide-react';
 import { api, download, type CurrentUser } from '@/lib/api';
 import { Button } from '@/components/ui/button';
@@ -42,12 +42,14 @@ type Stat=Geo&Record<string,number|string>;
 type Summary={result:Result;rows:Stat[];total:Partial<Stat>};
 type Job={id:number;kind:'upload'|'run'|'export';filename:string;stage:string;status:string;error?:string;
   result?:{result_id?:number;download?:boolean}};
+const jobFinished=(job:Job)=>job.status==='succeeded'||job.status==='failed';
+type SummaryExport={key:string;month:string;job?:Job;state:'preparing'|'downloading'|'ready'|'failed';error?:string};
 type Hit={row_id:number;account:string;city:string;county:string;room_after:string;records:number};
 type Quality={row_id:number;account:string;city:string;county:string;room_decision:string;reason:string;sources:Origin[];
   raw:Record<string,string>;room_before?:string;room_after?:string;match_before?:string;match_after?:string};
 type Detail={account:string;record_total:number;order_total:number;records:{
   row_id:number;raw:Record<string,string>;room_before:string;room_after:string;match_before:string;match_after:string;
-  hits:{rule:string;detail:string}[];problems:{reason:string}[];sources:Origin[];room_sources:Record<string,Origin[]>;
+  hits:{rule:string;detail:string}[];problems:{reason:string}[];
 }[];orders:{serial:string;city:string;county:string;kind:string;result:string;order_type:string;modem:string;within:boolean;
   disputed:boolean;time_field:string;used_time:string;match_on:string;sources:Origin[]}[];
   peers:{row_id:number;account:string;city:string;county:string}[]};
@@ -69,6 +71,8 @@ export default function AccountChangeAudit({user}:{user:CurrentUser}){
   const [historyPage,setHistoryPage]=useState(1);
   const [jobs,setJobs]=useState<Job[]>([]);
   const [watch,setWatch]=useState<number>();
+  const [summaryExport,setSummaryExport]=useState<SummaryExport>();
+  const downloadAttempt=useRef<number>(undefined);
   const [form,setForm]=useState<Combo>({change_id:0,before_id:0,after_id:0,start:'',end:''});
   const [dirty,setDirty]=useState(false);
   const [geo,setGeo]=useState<Geo>({city:'',county:''});
@@ -142,7 +146,17 @@ export default function AccountChangeAudit({user}:{user:CurrentUser}){
     }
     void poll();
     return ()=>{canceled=true;clearTimeout(timer);};
-  },[user.id,watch,tab]);
+  },[user.id,watch,tab,summaryExport?.job?.id]);
+  useEffect(()=>{
+    if(summaryExport?.state!=='preparing'||!summaryExport.job)return;
+    const job=jobs.find(item=>item.id===summaryExport.job?.id);
+    if(job?.status==='failed'){
+      setSummaryExport({...summaryExport,state:'failed',error:job.error||'汇总生成失败，请重试。'});
+    }else if(job?.status==='succeeded'&&job.result?.download&&downloadAttempt.current!==job.id){
+      downloadAttempt.current=job.id;
+      void downloadSummary({...summaryExport,job});
+    }
+  },[jobs,summaryExport]);
   useEffect(()=>{
     if(tab!=='history')return;
     const c=new AbortController();
@@ -189,6 +203,19 @@ export default function AccountChangeAudit({user}:{user:CurrentUser}){
     setDirty(true);
   }
   function appendJob(job:Job){setJobs(old=>[job,...old.filter(x=>x.id!==job.id)]);}
+  function removeJobs(job?:Job){
+    const message=job?'删除这条后台任务及其可下载的文件？':'清空已结束的后台任务及其可下载的文件？';
+    if(!window.confirm(message+' 已发布的稽核结果和导入的数据仍可查询。'))return;
+    void act(async()=>{
+      const path=base+'/jobs'+(job?'/'+job.id:'');
+      const response=await api<{removed:number}>(path,{method:'DELETE'});
+      const remaining=await api<Job[]>(base+'/jobs');
+      setJobs(remaining);
+      setSummaryExport(previous=>previous?.job&&(!job||job.id===previous.job.id)&&
+        !remaining.some(item=>item.id===previous.job?.id)?undefined:previous);
+      setNotice(response.removed?'已清理 '+num(response.removed)+' 条后台任务。':'暂无可清理的后台任务。');
+    });
+  }
   function uploadFile(kind:Kind){
     void act(async()=>{
       const file=files[kind];if(!file)return;
@@ -199,7 +226,32 @@ export default function AccountChangeAudit({user}:{user:CurrentUser}){
       setNotice('文件已进入后台导入队列');
     });
   }
-  function exportFile(kind:'summary'|'hits'|'room'|'quality'){
+  const exportKey=result?params({id:result.id,...geo}):'';
+  const exporting=summaryExport?.state==='preparing'||summaryExport?.state==='downloading';
+  const visibleExport=summaryExport?.key===exportKey?summaryExport:undefined;
+  async function downloadSummary(task:SummaryExport){
+    if(!task.job)return;
+    setSummaryExport({...task,state:'downloading',error:undefined});
+    try{
+      await download(base+'/exports/'+task.job.id+'/download','账号变动异常稽核-'+task.month+'.xlsx');
+      setSummaryExport({...task,state:'ready'});
+    }catch(e){
+      setSummaryExport({...task,state:'ready',error:errorText(e)});
+    }
+  }
+  async function exportSummary(){
+    if(!result||exporting)return;
+    const task:SummaryExport={key:exportKey,month:result.month,state:'preparing'};
+    setSummaryExport(task);
+    try{
+      const job=await api<Job>(base+'/exports',post({result_id:result.id,kind:'summary',...geo}));
+      appendJob(job);
+      setSummaryExport({...task,job});
+    }catch(e){
+      setSummaryExport({...task,state:'failed',error:errorText(e)});
+    }
+  }
+  function exportFile(kind:'hits'|'room'|'quality'){
     if(!result)return;
     void act(async()=>{
       const scope=kind==='hits'&&selection?{...selection,keyword:applied}:{...geo,metric:'abnormal'};
@@ -215,11 +267,16 @@ export default function AccountChangeAudit({user}:{user:CurrentUser}){
     <header className="flex flex-wrap items-start justify-between gap-3">
       <div className="flex gap-3"><ClipboardCheck className="mt-1 text-primary"/><div><h1 className="text-2xl font-semibold">账号变动异常稽核</h1>
         <p className="mt-1 text-sm text-slate-500">按月关联机房台账与原始装移机工单</p></div></div>
-      {jobs.length>0&&<details className={panel+' max-w-xl py-2'}><summary className="cursor-pointer text-sm">后台任务（{jobs.filter(j=>j.status==='queued'||j.status==='running').length} 待完成）</summary>
+      {jobs.length>0&&<details className={panel+' max-w-xl py-2'}><summary className="cursor-pointer text-sm">后台任务（{jobs.filter(j=>!jobFinished(j)).length} 待完成）</summary>
+        <div className="mt-2 flex justify-end">
+          <Button size="sm" variant="outline" disabled={busy||exporting||!jobs.some(jobFinished)} onClick={()=>removeJobs()}>清空已结束</Button>
+        </div>
         <div className="mt-2 max-h-64 overflow-y-auto">{jobs.map(job=><div key={job.id} className="flex flex-wrap items-center gap-2 border-t border-slate-100 py-2 text-sm">
           <span>#{job.id} {job.kind==='upload'?'导入':job.kind==='run'?'稽核':'Excel 导出'}</span>
-          <span className="text-slate-500">{job.filename||job.stage} {job.error||''}</span>
+          <span className="text-slate-500">{job.filename} {job.stage} {job.error||''}</span>
           {job.kind==='export'&&job.result?.download&&<Button size="sm" variant="outline" onClick={()=>void act(()=>download(base+'/exports/'+job.id+'/download','账号变动异常稽核.xlsx'))}>下载</Button>}
+          {jobFinished(job)&&<Button size="sm" variant="ghost" className="text-red-700" disabled={busy||exporting}
+            aria-label={'删除任务 #'+job.id} onClick={()=>removeJobs(job)}>删除</Button>}
         </div>)}</div></details>}
     </header>
     <nav className="flex flex-wrap gap-2 border-b border-slate-200" aria-label="稽核页签">
@@ -271,7 +328,14 @@ export default function AccountChangeAudit({user}:{user:CurrentUser}){
         <div className="mb-3 flex flex-wrap items-center justify-between gap-2"><h2 className="font-semibold">{geo.city?geo.city+'区县汇总':'账号变动异常稽核统计'}</h2>
           <div className="flex gap-2"><select aria-label="统计排序" className={select} value={sort} onChange={e=>setSort(e.target.value)}>
             <option value="area">地域顺序</option>{['abnormal','offline','drift','lost'].map(k=><option key={k} value={k}>{rules[k]}降序</option>)}</select>
-            <Button variant="outline" disabled={busy} onClick={()=>exportFile('summary')}><Download size={14}/>导出汇总</Button></div></div>
+            <Button variant="outline" title={admin?'导出地市、区县及异常账号明细':'导出授权范围内的地市和区县汇总'}
+              disabled={exporting} onClick={()=>void exportSummary()}><Download size={14}/>{visibleExport?.state==='preparing'?'正在生成…':visibleExport?.state==='downloading'?'正在下载…':'导出汇总'}</Button></div></div>
+        {visibleExport&&<div className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-lg bg-slate-50 px-3 py-2 text-sm">
+          {visibleExport.error?<p role="alert" className="text-red-700">{visibleExport.error}</p>:
+            <p role="status" className="text-slate-600">{visibleExport.state==='ready'?'Excel 已生成，已发起下载。':
+              visibleExport.state==='downloading'?'正在下载 Excel…':admin?'正在生成汇总和异常账号明细，完成后会自动下载。':'正在生成汇总 Excel，完成后会自动下载。'}</p>}
+          {visibleExport.state==='ready'&&<Button size="sm" variant="outline" onClick={()=>void downloadSummary(visibleExport)}>重新下载 Excel</Button>}
+        </div>}
         <SummaryTable summary={summary} geo={geo} admin={admin} sort={sort} jump={jump} visit={setGeo}/>
         <p className="mt-3 text-xs text-slate-500">全省和各地市分别去重，地市相加可能大于全省合计。</p>
       </section></>}
@@ -280,7 +344,8 @@ export default function AccountChangeAudit({user}:{user:CurrentUser}){
         {admin&&<Button variant="outline" disabled={busy} onClick={()=>exportFile('hits')}>导出当前明细</Button>}
         <Button variant="outline" onClick={()=>setSelection(undefined)}><ArrowLeft size={15}/>返回汇总</Button></div></div>
       <form className="flex flex-wrap gap-2" onSubmit={e=>{e.preventDefault();setApplied(search);setPage(1);}}>
-        <Input aria-label="搜索稽核记录" value={search} onChange={e=>setSearch(e.target.value)} placeholder="明细编号、账号显示值或机房" className="max-w-md"/>
+        <Input aria-label="搜索稽核记录" value={search} onChange={e=>setSearch(e.target.value)}
+          placeholder={admin?'明细编号、账号或机房':'明细编号或脱敏账号'} className="max-w-md"/>
         <Button type="submit">查询</Button><Button type="button" variant="outline" onClick={()=>{setSearch('');setApplied('');setPage(1);}}>清空</Button></form>
       <Table headers={['明细编号','宽带账号','地市','区县','变更后机房','记录数','操作']} rows={listing?.rows.map(r=>
         ['AC-'+r.row_id,r.account,r.city,r.county,r.room_after||'—',r.records,
@@ -298,10 +363,10 @@ export default function AccountChangeAudit({user}:{user:CurrentUser}){
             <div key={k}><dt className="text-xs text-slate-500">{fields[k]||k}</dt><dd className="break-all">{v||'—'}</dd></div>)}
             <div><dt className="text-xs text-slate-500">变更前机房</dt><dd>{r.room_before||rooms[r.match_before]}</dd></div>
             <div><dt className="text-xs text-slate-500">变更后机房</dt><dd>{r.room_after||rooms[r.match_after]}</dd></div></dl>
-          {r.hits.map(h=><p key={h.rule} className="mt-2 text-sm text-blue-800">{h.detail}</p>)}
-          {r.problems.map(p=><p key={p.reason} className="mt-2 text-sm text-amber-800">{p.reason}</p>)}
-          <p className="mt-2 text-xs text-slate-500">变动来源 {origin(r.sources)}</p>
-          {Object.entries(r.room_sources).map(([side,list])=><p key={side} className="mt-1 text-xs text-slate-500">{side==='before'?'前机房依据':'后机房依据'} {origin(list)}</p>)}
+          <div className="mt-2 space-y-1 text-base font-bold leading-relaxed text-red-700">
+            {r.hits.map(h=><p key={h.rule}>{h.detail}</p>)}
+            {r.problems.map(p=><p key={p.reason}>{p.reason}</p>)}
+          </div>
         </details>)}
         <Pager page={detailPage} size={10} total={detail.record_total} turn={setDetailPage}/>
         <h3 className="font-semibold">关联原始工单</h3>
