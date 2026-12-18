@@ -40,7 +40,7 @@ from .formula_engine import FUNCTIONS, DISPLAY_FORMATS, quote_identifier, valida
 from .feedback_mini import router as feedback_mini_router, revoke_binding as revoke_mini_binding
 from . import (
     account_change_audit, account_change_jobs, auth_sessions, data_access, db,
-    mfa, salary_analysis, work_order_audit, work_order_jobs,
+    cancellation_audit, cancellation_jobs, mfa, salary_analysis, work_order_audit, work_order_jobs,
 )
 from .data_scope import full_table_ids, scope_for_department, validate_scope
 from .feedback_service import (
@@ -173,10 +173,16 @@ def startup() -> None:
     account_workers = getattr(app.state, "account_change_workers", {})
     account_workers[db.DB_PATH] = account_change_jobs.Worker(db.DB_PATH)
     app.state.account_change_workers = account_workers
+    cancellation_workers = getattr(app.state, "cancellation_workers", {})
+    cancellation_workers[db.DB_PATH] = cancellation_jobs.Worker(db.DB_PATH)
+    app.state.cancellation_workers = cancellation_workers
 
 
 @app.on_event("shutdown")
 def stop_work_order_worker() -> None:
+    cancellation_worker = getattr(app.state, "cancellation_workers", {}).pop(db.DB_PATH, None)
+    if cancellation_worker:
+        cancellation_worker.close()
     account_worker = app.state.account_change_workers.pop(db.DB_PATH, None)
     if account_worker:
         account_worker.close()
@@ -579,6 +585,41 @@ def work_audit_import_jobs(user=Depends(require_roles("admin"))):
 def work_audit_enqueue(request: Request, file: UploadFile = File(...), complete_start: str = Form(""),
                        complete_end: str = Form(""), user=Depends(require_roles("admin"))):
     return work_order_jobs.enqueue(file.file,file.filename or "",user,complete_start,complete_end,client_ip(request))
+
+
+@protected.get("/api/cancellation-audit/context")
+def cancellation_audit_context(user=Depends(current_user)):
+    return cancellation_audit.context(user)
+
+
+@protected.get("/api/cancellation-audit/runs/{run_id}/summary")
+def cancellation_audit_summary(run_id: int, month: str, city: str = "", county: str = "",
+                               user=Depends(current_user)):
+    return cancellation_audit.summary(user, run_id, month, city, county)
+
+
+@protected.get("/api/cancellation-audit/runs/{run_id}/hits")
+def cancellation_audit_hits(run_id: int, month: str, metric: str, city: str = "", county: str = "",
+                            page: int = Query(1, ge=1), size: int = Query(20, ge=1, le=100),
+                            user=Depends(current_user)):
+    return cancellation_audit.hits(user, run_id, month, metric, city, county, page, size)
+
+
+@protected.get("/api/cancellation-audit/runs/{run_id}/export")
+def cancellation_audit_export(run_id: int, month: str, city: str = "", county: str = "",
+                              user=Depends(current_user)):
+    path, filename, scope = cancellation_audit.export_workbook(user, run_id, month, city, county)
+    return data_access.download(path, filename, lambda: cancellation_audit.verify_export_scope(user, scope))
+
+
+@app.get("/api/cancellation-audit/import-jobs")
+def cancellation_audit_import_jobs(user=Depends(require_roles("admin"))):
+    return cancellation_jobs.jobs(user)
+
+
+@app.post("/api/cancellation-audit/import-jobs", status_code=202)
+def cancellation_audit_enqueue(file: UploadFile = File(...), user=Depends(require_roles("admin"))):
+    return cancellation_jobs.enqueue(file.file, file.filename or "", user)
 
 
 class AccountChangeCombination(BaseModel):

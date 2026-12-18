@@ -149,6 +149,7 @@ import FeedbackModule from '@/components/feedback-module';
 import SalaryAnalysisModule from '@/components/salary-analysis-module';
 import WorkOrderAudit from '@/components/work-order-audit';
 import AccountChangeAudit from '@/components/account-change-audit';
+import CancellationAudit from '@/components/cancellation-audit';
 import AdminAuthenticator from '@/components/admin-authenticator';
 
 const JIANGXI_CITIES = [
@@ -173,6 +174,7 @@ type PageKey =
   | 'salary-analysis'
   | 'work-order-audit'
   | 'account-change-audit'
+  | 'cancellation-audit'
   | 'feedback'
   | 'raw'
   | 'relations'
@@ -192,6 +194,7 @@ const pageTitles: Record<PageKey, string> = {
   'salary-analysis': '装维薪酬分析',
   'work-order-audit': '工单异常稽核',
   'account-change-audit': '账号变动异常稽核',
+  'cancellation-audit': '异常撤单稽核',
   feedback: '一线流程意见反馈',
   raw: '线下工单原始报表',
   relations: '表关联',
@@ -206,6 +209,7 @@ function initialAnalyticsPage(user: CurrentUser): PageKey {
   const page = new URLSearchParams(window.location.search).get('page');
   if (page === 'account-change-audit' && user.account_change_audit_access) return page;
   if (page === 'work-order-audit' && user.work_order_audit_access) return page;
+  if (page === 'cancellation-audit' && user.work_order_audit_access) return page;
   return 'dashboard';
 }
 
@@ -367,6 +371,7 @@ export default function PrototypeApp() {
           {page === 'salary-analysis' && user.salary_analysis_access && <SalaryAnalysisModule user={user} />}
           {page === 'work-order-audit' && user.work_order_audit_access && <WorkOrderAudit />}
           {page === 'account-change-audit' && user.account_change_audit_access && <AccountChangeAudit user={user} />}
+          {page === 'cancellation-audit' && user.work_order_audit_access && <CancellationAudit />}
           {page === 'feedback' && (
             <FeedbackModule user={user} flash={flash} />
           )}
@@ -660,6 +665,7 @@ function Sidebar({
             <div className="ml-3 border-l border-slate-200 pl-2">
               {user.work_order_audit_access && <NavItem icon={ClipboardCheck} label="工单异常稽核" active={page==='work-order-audit'} onClick={()=>navigate('work-order-audit')}/>}
               {user.account_change_audit_access && <NavItem icon={Fingerprint} label="账号变动异常稽核" active={page==='account-change-audit'} onClick={()=>navigate('account-change-audit')}/>}
+              {user.work_order_audit_access && <NavItem icon={FileWarning} label="异常撤单稽核" active={page==='cancellation-audit'} onClick={()=>navigate('cancellation-audit')}/>}
             </div>
           </details>
         )}

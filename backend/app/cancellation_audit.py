@@ -1,0 +1,434 @@
+"""Cancellation-audit snapshots, scoped reports, evidence and exports."""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import sqlite3
+from collections import defaultdict
+from pathlib import Path
+
+from fastapi import HTTPException
+from openpyxl import Workbook
+from openpyxl.cell import WriteOnlyCell
+from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
+from openpyxl.styles import Font, PatternFill
+
+from . import cancellation_import as parser, data_access, db, work_order_audit
+
+MAX_UPLOAD_BYTES = int(os.getenv("CANCELLATION_MAX_UPLOAD_BYTES", str(512 * 1024**2)))
+FIELDS = ("serial city county number product order_type business_type result month archived created ended deadline "
+          "reason address address_key access hall staff account product_mask reason_category").split()
+METRICS = {
+    "repeat2": "同账号同业务类型撤单2次",
+    "repeat3": "同账号同业务类型撤单3次及以上",
+    "recovered": "撤单回捞成功数",
+    "near_deadline": "疑似规避超时撤单",
+    "grab": "疑似抢单撤单",
+    "transfer": "应转派但撤单数量",
+    "resource": "资源原因不规范撤单数",
+}
+DEFINITIONS = {
+    "repeat2": "同地市（下钻时同区县）、同接入号码、同产品及订单类型，归档月内恰好2张失败工单，按组合计数。",
+    "repeat3": "同地市（下钻时同区县）、同接入号码、同产品及订单类型，归档月内至少3张失败工单，按组合计数。",
+    "recovered": "撤单归档后存在同接入号码、同产品、同订单类型的成功归档工单，按接入号码去重计数。",
+    "near_deadline": "最后一次上门安装结束时间处于完成时限前1小时内（含边界）。",
+    "grab": "撤单归档后48小时内存在同接入号码、同产品、同订单类型的成功归档工单，按撤单流水号去重。",
+    "transfer": "满足疑似抢单撤单条件，且原单、成功单的有效装维账号不同，按撤单流水号去重。",
+    "resource": "建设或网络原因撤单前，在同安装地址、同产品、同接入方式已有安装成功工单，按撤单流水号去重。成功单的最后一次上门安装结束时间须早于撤单的该时间。",
+}
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS cancellation_runs (
+  id INTEGER PRIMARY KEY, filename TEXT NOT NULL, digest TEXT NOT NULL,
+  file_key TEXT NOT NULL, created_by INTEGER NOT NULL, created_at TEXT NOT NULL,
+  finished_at TEXT, status TEXT NOT NULL, stage TEXT NOT NULL,
+  metadata TEXT, error TEXT, bytes INTEGER NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS cancellation_active_digest ON cancellation_runs(digest)
+  WHERE status IN ('queued','running','succeeded');
+CREATE TABLE IF NOT EXISTS cancellation_orders (
+  id INTEGER PRIMARY KEY, run_id INTEGER NOT NULL REFERENCES cancellation_runs(id),
+  serial TEXT NOT NULL, city TEXT NOT NULL, county TEXT NOT NULL,
+  number TEXT NOT NULL, product TEXT NOT NULL, order_type TEXT NOT NULL, business_type TEXT NOT NULL,
+  result INTEGER NOT NULL CHECK(result IN (0,1)), month TEXT NOT NULL,
+  archived INTEGER NOT NULL, created INTEGER, ended INTEGER, deadline INTEGER,
+  reason TEXT NOT NULL, address TEXT NOT NULL, address_key TEXT NOT NULL, access TEXT NOT NULL,
+  hall TEXT NOT NULL, staff TEXT NOT NULL, account TEXT NOT NULL,
+  product_mask INTEGER NOT NULL, reason_category INTEGER NOT NULL,
+  sheet TEXT NOT NULL, source_row INTEGER NOT NULL,
+  UNIQUE(run_id, serial)
+);
+CREATE INDEX IF NOT EXISTS cancellation_region ON cancellation_orders(run_id,month,city,county,result);
+CREATE INDEX IF NOT EXISTS cancellation_business ON cancellation_orders(run_id,city,number,product,business_type,result,archived);
+CREATE INDEX IF NOT EXISTS cancellation_order ON cancellation_orders(run_id,city,number,product,order_type,result,archived);
+CREATE INDEX IF NOT EXISTS cancellation_address ON cancellation_orders(run_id,city,address_key,product,access,result,ended);
+"""
+
+
+def db_path(platform_path=None):
+    return (platform_path or db.DB_PATH).with_name("cancellation-audit.db")
+
+
+def initialize(platform_path=None):
+    with db.connection(path=db_path(platform_path)) as conn:
+        conn.executescript(SCHEMA)
+
+
+def dump(value):
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+
+
+def scope_for(user):
+    # Same explicit row-level authorization as the adjacent work-order audit.
+    # The new module is not exposed as a generic raw table.
+    with db.connection() as conn:
+        scope = work_order_audit.work_scope(conn, user, schema="main")
+    data_access.set_scope({"mode": scope.mode, "cities": scope.cities, "counties": scope.counties},
+                          {"mode": scope.mode, "cities": scope.cities, "counties": scope.counties})
+    return scope
+
+
+def authorize_region(scope, city="", county=""):
+    if county and not city:
+        raise HTTPException(422, "请选择区县所属地市")
+    if city and scope.cities and city not in scope.cities:
+        raise HTTPException(403, "当前账号无权查看该地市")
+    if county and scope.counties and county not in scope.counties:
+        raise HTTPException(403, "当前账号无权查看该区县")
+
+
+def _filter(scope, run, city="", county="", month="", alias=""):
+    authorize_region(scope, city, county)
+    prefix = alias + "." if alias else ""
+    clauses, args = scope.conditions({"地市": "city", "区县": "county"}, alias=prefix)
+    clauses.insert(0, prefix + "run_id=?")
+    args.insert(0, run)
+    for k, v in (("city", city), ("county", county), ("month", month)):
+        if v:
+            clauses.append(prefix + k + "=?")
+            args.append(v)
+    return " AND ".join(clauses), args
+
+
+def _ready(conn, scope, run, month):
+    work_order_audit._check_month(month)
+    if not conn.execute("SELECT 1 FROM cancellation_runs WHERE id=? AND status='succeeded'", (run,)).fetchone():
+        raise HTTPException(404, "该批次不存在或尚未完成分析")
+    where, args = _filter(scope, run, month=month)
+    if not conn.execute(f"SELECT 1 FROM cancellation_orders WHERE {where} LIMIT 1", args).fetchone():
+        raise HTTPException(404, "该批次及月份没有授权范围内的数据")
+
+
+def context(user):
+    scope = scope_for(user)
+    with db.connection(path=db_path()) as conn:
+        # No filename, import totals or unfiltered metadata for a restricted user.
+        clauses, args = scope.conditions({"地市": "city", "区县": "county"}, alias="o.")
+        where = " AND ".join(["r.status='succeeded'", *clauses])
+        rows = conn.execute(f"""SELECT r.id,r.filename,r.finished_at,o.month,COUNT(*) count
+            FROM cancellation_runs r JOIN cancellation_orders o ON o.run_id=r.id
+            WHERE {where} GROUP BY r.id,o.month ORDER BY r.id DESC,o.month DESC""", args)
+        runs = {}
+        for r in rows:
+            entry = runs.setdefault(r["id"], {"id": r["id"],
+                "label": r["filename"] if user["role"] == "admin" else f"分析批次 #{r['id']}",
+                "finished_at": r["finished_at"], "months": []})
+            entry["months"].append({"month": r["month"], "count": r["count"]})
+        data_access.returned(len(runs))
+        return {"runs": list(runs.values()), "can_import": user["role"] == "admin",
+                "scope_label": "全省" if scope.mode == "admin" else "授权范围",
+                "max_upload_bytes": MAX_UPLOAD_BYTES, "metrics": METRICS, "definitions": DEFINITIONS}
+
+
+def insert_order(conn, run, record, sheet, source_row):
+    values = tuple(record[f] for f in FIELDS)
+    columns = ",".join(["run_id", *FIELDS, "sheet", "source_row"])
+    marks = ",".join("?" for _ in range(len(FIELDS) + 3))
+    cur = conn.execute(f"INSERT OR IGNORE INTO cancellation_orders({columns}) VALUES({marks})",
+                       (run, *values, sheet, source_row))
+    if cur.rowcount:
+        return True
+    old = conn.execute(f"SELECT {','.join(FIELDS)} FROM cancellation_orders WHERE run_id=? AND serial=?",
+                       (run, record["serial"])).fetchone()
+    if old is None or tuple(old) != values:
+        raise HTTPException(422, f"工作表 {sheet} 第{source_row}行存在重复流水号但字段不一致，请核对源文件")
+    return False
+
+
+def _rate(n, d):
+    return n / d if d else None
+
+
+def _empty(city, county=""):
+    return {"city": city, "county": county, "total": 0, "success": 0, "failed": 0,
+            "products": [{"name": name, "total": 0, "failed": 0} for name in parser.PRODUCTS],
+            "reasons": [{"name": name, "failed": 0} for name in parser.REASONS],
+            "anomalies": dict.fromkeys(METRICS, 0)}
+
+
+def _finish(row):
+    row["rate"] = _rate(row["failed"], row["total"])
+    for p in row["products"]:
+        p["rate"] = _rate(p["failed"], p["total"])
+    for r in row["reasons"]:
+        r["rate"] = _rate(r["failed"], row["failed"])
+    return row
+
+
+def _sum(rows, label):
+    total = _empty(label)
+    for row in rows:
+        for k in ("total", "success", "failed"):
+            total[k] += row[k]
+        for i, p in enumerate(row["products"]):
+            for k in ("total", "failed"):
+                total["products"][i][k] += p[k]
+        for i, r in enumerate(row["reasons"]):
+            total["reasons"][i]["failed"] += r["failed"]
+        for k, v in row["anomalies"].items():
+            total["anomalies"][k] += v
+    return _finish(total)
+
+
+def _cte(scope, run, month, city="", county=""):
+    where, args = _filter(scope, run, city, county)
+    # All months in this upload are available for historical / subsequent matches.
+    return (f"WITH eligible AS NOT MATERIALIZED (SELECT * FROM cancellation_orders WHERE {where}), "
+            "current_rows AS NOT MATERIALIZED (SELECT * FROM eligible WHERE month=?), "
+            "failed AS NOT MATERIALIZED (SELECT * FROM current_rows WHERE result=0) ", [*args, month])
+
+
+def _pair_conditions(metric, by_county):
+    region = "s.city=f.city" + (" AND s.county=f.county" if by_county else "")
+    valid_number = "f.number<>'' AND s.number=f.number AND s.product=f.product"
+    if metric == "recovered":
+        return f"{region} AND {valid_number} AND s.order_type=f.order_type AND s.archived>f.archived"
+    if metric in {"grab", "transfer"}:
+        condition = f"{region} AND {valid_number} AND s.order_type=f.order_type AND s.archived>f.archived AND s.archived<=f.archived+172800"
+        if metric == "transfer":
+            condition += " AND f.account<>'' AND s.account<>'' AND s.account<>f.account"
+        return condition
+    if metric == "resource":
+        return (f"{region} AND f.reason IN ('建设原因','网络原因') AND f.address_key<>'' AND s.address_key=f.address_key "
+                "AND s.product=f.product AND f.access<>'' AND s.access=f.access AND s.ended<f.ended")
+    raise ValueError(metric)
+
+
+def _predicate(metric, by_county):
+    if metric == "near_deadline":
+        return "f.deadline-f.ended BETWEEN 0 AND 3600"
+    return f"EXISTS (SELECT 1 FROM eligible s WHERE s.result=1 AND {_pair_conditions(metric, by_county)})"
+
+
+def _region_reports(conn, scope, run, month, city="", county=""):
+    by_county = bool(city)
+    cte, args = _cte(scope, run, month, city, county)
+    region = "city,county" if by_county else "city,'' AS county"
+    group = "city,county" if by_county else "city"
+    exprs = []
+    for i in range(6):
+        cond = f"product_mask & {1<<i} <> 0" if i<5 else "product_mask=0"
+        exprs.extend([f"SUM(CASE WHEN {cond} THEN 1 ELSE 0 END) p{i}",
+                      f"SUM(CASE WHEN ({cond}) AND result=0 THEN 1 ELSE 0 END) pf{i}"])
+    exprs.extend(f"SUM(CASE WHEN result=0 AND reason_category={i} THEN 1 ELSE 0 END) r{i}" for i in range(5))
+    rows = {}
+    for raw in conn.execute(cte + f"SELECT {region},COUNT(*) total,SUM(result) success,SUM(1-result) failed,{','.join(exprs)} FROM current_rows GROUP BY {group}", args):
+        row = _empty(raw["city"], raw["county"])
+        row.update(total=raw["total"], success=raw["success"], failed=raw["failed"])
+        for i, p in enumerate(row["products"]):
+            p.update(total=raw[f"p{i}"], failed=raw[f"pf{i}"])
+        for i, r in enumerate(row["reasons"]):
+            r["failed"] = raw[f"r{i}"]
+        rows[(row["city"], row["county"])] = row
+    for raw in conn.execute(cte + f"SELECT {group},SUM(n=2) repeat2,SUM(n>=3) repeat3 FROM (SELECT {group},number,product,order_type,COUNT(*) n FROM failed WHERE number<>'' GROUP BY {group},number,product,order_type HAVING n>=2) GROUP BY {group}", args):
+        row = rows[(raw["city"], raw["county"] if by_county else "")]
+        row["anomalies"].update(repeat2=raw["repeat2"], repeat3=raw["repeat3"])
+    for metric in ("recovered", "near_deadline", "grab", "transfer", "resource"):
+        count = "COUNT(DISTINCT f.number)" if metric == "recovered" else "COUNT(*)"
+        for raw in conn.execute(cte + f"SELECT {group},{count} n FROM failed f WHERE {_predicate(metric, by_county)} GROUP BY {group}", args):
+            row = rows[(raw["city"], raw["county"] if by_county else "")]
+            row["anomalies"][metric] = raw["n"]
+    result = [_finish(r) for r in sorted(rows.values(), key=lambda r: (r["city"], r["county"]))]
+    high = sorted((r for r in result if r["rate"] is not None), key=lambda r: (-r["rate"], -r["failed"], r["city"], r["county"]))[:3]
+    for row in high:
+        row["highlight"] = True
+    label = (city + (county or "汇总")) if city else ("全省汇总" if scope.mode == "admin" else "授权范围汇总")
+    return result, _sum(result, label)
+
+
+def _rankings(conn, scope, run, month):
+    # TOP rankings stay provincial (or within the reader's authorized scope),
+    # even when the four geographic tables are drilled down to a county.
+    cte, args = _cte(scope, run, month)
+    def ranked(field, limit, threshold=True, reason=None):
+        # Keep separate identities with the same display name in different regions.
+        # Staff is labeled by name, keyed by account when present (name fallback).
+        if field == "staff":
+            identity = "CASE WHEN account<>'' THEN account ELSE staff END"
+            name = "MAX(staff) AS name"
+            extra = f",{identity} identity"
+            group = f"city,county,{identity}"
+        else:
+            name = field + " AS name"
+            extra = ""
+            group = f"city,county,{field}" if field != "county" else "city,county"
+        flag = "result=0" if reason is None else f"result=0 AND reason='{reason}'"
+        sql = (cte + f"SELECT city,county,{name}{extra},COUNT(*) total,SUM(CASE WHEN {flag} THEN 1 ELSE 0 END) failed "
+               f"FROM current_rows WHERE {field}<>'' GROUP BY {group} "
+               + ("HAVING failed*10>=total*3 " if threshold else "HAVING failed>0 ")
+               + "ORDER BY failed*1.0/total DESC,failed DESC,city,county,name LIMIT ?")
+        return [dict(r) | {"rate": _rate(r["failed"], r["total"])} for r in conn.execute(sql, [*args, limit])]
+    return {"counties": ranked("county", 10), "halls": ranked("hall", 10), "staff": ranked("staff", 20),
+            "staff_causes": {reason: ranked("staff", 10, False, reason) for reason in ("前台原因", "用户原因", "网络原因", "建设原因")}}
+
+
+def summary(user, run, month, city="", county=""):
+    scope = scope_for(user)
+    with db.connection(path=db_path()) as conn:
+        conn.execute("BEGIN")
+        _ready(conn, scope, run, month)
+        rows, total = _region_reports(conn, scope, run, month, city, county)
+        rankings = _rankings(conn, scope, run, month)
+        data_access.returned(len(rows)+1+sum(len(rankings[k]) for k in ("counties", "halls", "staff")) + sum(map(len, rankings["staff_causes"].values())),
+                             ((month, r["city"], r["county"]) for r in rows))
+        return {"rows": rows, "total": total, "rankings": rankings, "city": city, "county": county,
+                "scope_label": "全省" if scope.mode == "admin" else "授权范围", "metrics": METRICS}
+
+
+def _detail_base(metric, by_county):
+    group = "f.city,f.county" if by_county else "f.city"
+    if metric in ("repeat2", "repeat3"):
+        threshold = "=2" if metric == "repeat2" else ">=3"
+        return (f"SELECT MIN(f.id) id,COUNT(*) group_count FROM failed f WHERE f.number<>'' "
+                f"GROUP BY {group},f.number,f.product,f.order_type HAVING COUNT(*){threshold}")
+    if metric == "recovered":
+        return (f"SELECT MIN(f.id) id,COUNT(*) group_count FROM failed f WHERE {_predicate(metric, by_county)} "
+                f"GROUP BY {group},f.number")
+    return f"SELECT f.id,1 group_count FROM failed f WHERE {_predicate(metric, by_county)}"
+
+
+def _display_order(row, *, mask=False):
+    fields = ("serial", "city", "county", "number", "product", "order_type", "business_type", "staff", "account",
+              "reason", "address", "access", "hall", "sheet", "source_row")
+    out = {f: row[f] for f in fields}
+    out.update({f: parser.stamp(row[f]) for f in ("archived", "created", "ended", "deadline")})
+    out["result"] = "成功" if row["result"] == 1 else "失败"
+    if mask:
+        if out["number"]:
+            out["number"] = work_order_audit._mask_access_number(out["number"])
+        if out["address"]:
+            out["address"] = out["address"][:7] + ("****" if len(out["address"]) > 7 else "")
+    return out
+
+
+def hits(user, run, month, metric, city="", county="", page=1, size=20):
+    if metric not in METRICS:
+        raise HTTPException(422, "无效的撤单稽核指标")
+    scope = scope_for(user)
+    by_county = bool(county)
+    with db.connection(path=db_path()) as conn:
+        conn.execute("BEGIN")
+        _ready(conn, scope, run, month)
+        cte, args = _cte(scope, run, month, city, county)
+        select = _detail_base(metric, by_county)
+        count = conn.execute(cte + f"SELECT COUNT(*) FROM ({select})", args).fetchone()[0]
+        rows = conn.execute(cte + f"SELECT e.*,h.group_count FROM ({select}) h JOIN current_rows e ON e.id=h.id ORDER BY e.city,e.county,e.archived,e.id LIMIT ? OFFSET ?",
+                            [*args, size, (page-1)*size]).fetchall()
+        items, regions, objects = [], [], []
+        for row in rows:
+            item = _display_order(row, mask=user["role"] != "admin") | {"group_count": row["group_count"], "related": []}
+            regions.append((month, row["city"], row["county"]))
+            objects.append(("main", "work_order", row["serial"]))
+            if metric in ("repeat2", "repeat3"):
+                region = "s.city=f.city" + (" AND s.county=f.county" if by_county else "")
+                sql = (cte + f"SELECT s.* FROM failed s JOIN failed f ON f.id=? WHERE {region} AND s.number=f.number "
+                       "AND s.product=f.product AND s.order_type=f.order_type AND s.id<>f.id ORDER BY s.archived,s.id LIMIT 10")
+                related = conn.execute(sql, [*args, row["id"]]).fetchall()
+            elif metric != "near_deadline":
+                order = "s.ended DESC,s.id" if metric == "resource" else "s.archived,s.id"
+                sql = (cte + f"SELECT s.* FROM eligible s JOIN failed f ON f.id=? WHERE s.result=1 AND {_pair_conditions(metric, by_county)} ORDER BY {order} LIMIT 1")
+                related = conn.execute(sql, [*args, row["id"]]).fetchall()
+            else:
+                related = []
+            for s in related:
+                item["related"].append(_display_order(s, mask=user["role"] != "admin"))
+                regions.append((s["month"], s["city"], s["county"]))
+                objects.append(("related", "work_order", s["serial"]))
+            items.append(item)
+        data_access.returned(len(rows)+sum(len(i["related"]) for i in items), regions, objects)
+        return {"items": items, "total": count, "page": page, "size": size, "metric": metric}
+
+
+def _excel_cell(sheet, value, *, percent=False, header=False, highlight=False):
+    if isinstance(value, str):
+        value = ILLEGAL_CHARACTERS_RE.sub("", value)[:32767]
+    c = WriteOnlyCell(sheet, value=value)
+    if isinstance(value, str):
+        c.data_type = "s"  # user-supplied strings must never become Excel formulas
+    if header:
+        c.fill = PatternFill("solid", fgColor="E6EFFB")
+        c.font = Font(bold=True, color="23466D")
+    if percent:
+        c.number_format = "0.00%"
+    if highlight:
+        c.font = Font(color="C00000", bold=True)
+    return c
+
+
+def _write_table(wb, title, headers, rows, percentages=(), highlights=()):
+    ws = wb.create_sheet(title)
+    ws.freeze_panes = "B2"
+    for i in range(len(headers)):
+        from openpyxl.utils import get_column_letter
+        ws.column_dimensions[get_column_letter(i+1)].width = 20 if i == 0 else 17
+    ws.append([_excel_cell(ws, v, header=True) for v in headers])
+    for j, row in enumerate(rows):
+        ws.append([_excel_cell(ws, v, percent=i in percentages, highlight=j in highlights and i in percentages) for i, v in enumerate(row)])
+
+
+def export_workbook(user, run, month, city="", county=""):
+    original_scope = scope_for(user)
+    report = summary(user, run, month, city, county)
+    regions = [*report["rows"], report["total"]]
+    rankings = report["rankings"]
+    count = len(regions)*4+sum(len(rankings[k]) for k in ("counties", "halls", "staff"))+sum(map(len, rankings["staff_causes"].values()))
+    data_access.check_export_rows(count, data_access.export_limit(user))
+    wb = Workbook(write_only=True)
+    def region_name(r):
+        return r["county"] or r["city"]
+    _write_table(wb, "整体撤单情况", ["地市/区县", "装移机工单总量", "安装成功工单量", "安装失败工单量", "撤单率"],
+                 [[region_name(r), r["total"], r["success"], r["failed"], r["rate"]] for r in regions], (4,),
+                 [i for i,r in enumerate(regions) if r.get("highlight")])
+    headers = ["地市/区县"]+[name+"·"+k for name in parser.PRODUCTS for k in ("总工单量","安装失败工单量","撤单率")]
+    _write_table(wb, "分产品撤单情况", headers,
+                 [[region_name(r)]+[p[k] for p in r["products"] for k in ("total","failed","rate")] for r in regions], tuple(range(3,len(headers),3)))
+    _write_table(wb, "撤单异常情况", ["地市/区县", *METRICS.values()],
+                 [[region_name(r), *[r["anomalies"][k] for k in METRICS]] for r in regions])
+    headers = ["地市/区县"]+[name+"·"+k for name in parser.REASONS for k in ("撤单数","占比")]
+    _write_table(wb, "分原因撤单情况", headers,
+                 [[region_name(r)]+[p[k] for p in r["reasons"] for k in ("failed","rate")] for r in regions], tuple(range(2,len(headers),2)))
+    for k, title in (("counties","冒高区县TOP10"),("halls","冒高营业厅TOP10"),("staff","冒高装维TOP20")):
+        extra = [] if k == "counties" else ["营业厅" if k == "halls" else "装维人员"]
+        _write_table(wb, title, ["排行","地市","区县",*extra,"工单总量","撤单量","撤单率"],
+                     [[i+1,r["city"],r["county"],*([r["name"]] if extra else []),r["total"],r["failed"],r["rate"]] for i,r in enumerate(rankings[k])], (5+len(extra),))
+    causes = rankings["staff_causes"]
+    headers = [reason+"·"+h for reason in causes for h in ("地市","区县","装维","撤单率")]
+    _write_table(wb, "各类撤单原因装维TOP10", headers,
+                 [[value for items in causes.values() for value in ([items[i][k] for k in ("city","county","name","rate")] if i<len(items) else [None]*4)]
+                  for i in range(max((len(x) for x in causes.values()),default=0))], tuple(range(3,len(headers),4)))
+    _write_table(wb, "稽核口径", ["指标", "统计说明"], [
+        ["基础范围", "排除产品或订单类型含换机、改的工单；流水号去重；安装结果为失败即撤单。"],
+        ["归档月份", "跨月关联仅限同一上传批次；相邻月份需合并上传。"],
+        ["区域下钻", "地市和区县独立匹配，跨区县关联可能导致异常指标不可直接加总。"],
+        ["产品统计", "各产品独立统计，融合工单可能计入多个产品。"],
+        ["TOP排名", "撤单率≥30%；分原因装维排名按对应原因撤单数除以装维总工单量。"],
+        *[[METRICS[k], v] for k,v in DEFINITIONS.items()]])
+    data_access.returned(count)
+    path = data_access.save_workbook(wb)
+    return path, f"异常撤单稽核_{month}.xlsx", original_scope
+
+
+def verify_export_scope(user, original_scope):
+    if scope_for(user) != original_scope:
+        raise HTTPException(403, "导出期间数据权限发生变化，请重新生成")
