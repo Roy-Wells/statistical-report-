@@ -148,6 +148,46 @@ class CancellationAudit(unittest.TestCase):
         finally:
             path.unlink(missing_ok=True)
 
+    def test_staff_rankings_group_by_account_and_export_counts(self):
+        rows = []
+        for i in range(10):
+            rows.extend([
+                order(f"FIRST-{i}", account="00012",
+                      staff="同名装维" if i < 3 else "曾用姓名" if i < 6 else "",
+                      result="失败" if i < 4 else "成功", reason="网络原因" if i < 2 else "用户原因"),
+                order(f"SECOND-{i}", account="00013", staff="同名装维",
+                      result="失败" if i < 3 else "成功", reason="网络原因"),
+                order(f"EMPTY-{i}", account="", staff="同名装维", reason="网络原因"),
+            ])
+        job = self.upload(rows)
+        self.assertEqual(job["status"], "succeeded", job.get("error"))
+        report = audit.summary(ADMIN, job["id"], MONTH)
+        self.assertEqual(report["total"]["total"], 30)
+        rankings = report["rankings"]
+        self.assertEqual([(r["name"], r["total"], r["failed"]) for r in rankings["staff"]],
+                         [("00012", 10, 4), ("00013", 10, 3)])
+        self.assertEqual([(r["name"], r["total"], r["failed"], r["rate"])
+                          for r in rankings["staff_causes"]["网络原因"]],
+                         [("00013", 10, 3, .3), ("00012", 10, 2, .2)])
+
+        path, _, _ = audit.export_workbook(ADMIN, job["id"], MONTH)
+        try:
+            with path.open("rb") as stream:
+                book = load_workbook(stream, read_only=True)
+                try:
+                    high = list(book["冒高装维TOP20"].values)
+                    self.assertEqual(high[0][3:6], ("装维账号", "工单总量", "撤单量"))
+                    self.assertEqual(high[1][3:6], ("00012", 10, 4))
+                    causes = list(book["各类撤单原因装维TOP10"].values)
+                    account = causes[0].index("网络原因·装维账号")
+                    self.assertEqual(causes[0][account:account+4],
+                                     ("网络原因·装维账号", "网络原因·工单总量", "网络原因·撤单量", "网络原因·撤单率"))
+                    self.assertEqual(causes[2][account:account+4], ("00012", 10, 2, .2))
+                finally:
+                    book.close()
+        finally:
+            path.unlink(missing_ok=True)
+
     def test_conflicting_duplicate_columns_and_records(self):
         result=self.upload([order("A")],conflict=True)
         self.assertEqual(result["status"],"failed")

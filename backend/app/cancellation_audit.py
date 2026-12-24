@@ -268,28 +268,18 @@ def _rankings(conn, scope, run, month):
     # even when the four geographic tables are drilled down to a county.
     cte, args = _cte(scope, run, month)
     def ranked(field, limit, *, min_rate=30, min_orders=1, reason=None):
-        # Keep separate identities with the same display name in different regions.
-        # Staff is labeled by name, keyed by account when present (name fallback).
-        if field == "staff":
-            identity = "CASE WHEN account<>'' THEN account ELSE staff END"
-            name = "MAX(staff) AS name"
-            extra = f",{identity} identity"
-            group = f"city,county,{identity}"
-        else:
-            name = field + " AS name"
-            extra = ""
-            group = f"city,county,{field}" if field != "county" else "city,county"
+        group = f"city,county,{field}" if field != "county" else "city,county"
         flag = "result=0" if reason is None else "result=0 AND reason=?"
         params = [*args] if reason is None else [*args, reason]
-        sql = (cte + f"SELECT city,county,{name}{extra},COUNT(*) total,SUM(CASE WHEN {flag} THEN 1 ELSE 0 END) failed "
+        sql = (cte + f"SELECT city,county,{field} AS name,COUNT(*) total,SUM(CASE WHEN {flag} THEN 1 ELSE 0 END) failed "
                f"FROM current_rows WHERE {field}<>'' GROUP BY {group} "
                "HAVING total>=? AND failed>0 AND failed*100>=total*? "
                "ORDER BY failed*1.0/total DESC,failed DESC,city,county,name LIMIT ?")
         return [dict(r) | {"rate": _rate(r["failed"], r["total"])}
                 for r in conn.execute(sql, [*params, min_orders, min_rate, limit])]
     return {"counties": ranked("county", 10, min_rate=25), "halls": ranked("hall", 10),
-            "staff": ranked("staff", 20, min_orders=10),
-            "staff_causes": {reason: ranked("staff", 10, min_rate=0, min_orders=10, reason=reason)
+            "staff": ranked("account", 20, min_orders=10),
+            "staff_causes": {reason: ranked("account", 10, min_rate=0, min_orders=10, reason=reason)
                              for reason in ("前台原因", "用户原因", "网络原因", "建设原因")}}
 
 
@@ -419,20 +409,24 @@ def export_workbook(user, run, month, city="", county=""):
     _write_table(wb, "分原因撤单情况", headers,
                  [[region_name(r)]+[p[k] for p in r["reasons"] for k in ("failed","rate")] for r in regions], tuple(range(2,len(headers),2)))
     for k, title in (("counties","冒高区县TOP10"),("halls","冒高营业厅TOP10"),("staff","冒高装维TOP20")):
-        extra = [] if k == "counties" else ["营业厅" if k == "halls" else "装维人员"]
+        extra = [] if k == "counties" else ["营业厅" if k == "halls" else "装维账号"]
         _write_table(wb, title, ["排行","地市","区县",*extra,"工单总量","撤单量","撤单率"],
                      [[i+1,r["city"],r["county"],*([r["name"]] if extra else []),r["total"],r["failed"],r["rate"]] for i,r in enumerate(rankings[k])], (5+len(extra),))
     causes = rankings["staff_causes"]
-    headers = [reason+"·"+h for reason in causes for h in ("地市","区县","装维","撤单率")]
+    cause_fields = ("city", "county", "name", "total", "failed", "rate")
+    cause_columns = ("地市", "区县", "装维账号", "工单总量", "撤单量", "撤单率")
+    headers = [reason+"·"+h for reason in causes for h in cause_columns]
     _write_table(wb, "各类撤单原因装维TOP10", headers,
-                 [[value for items in causes.values() for value in ([items[i][k] for k in ("city","county","name","rate")] if i<len(items) else [None]*4)]
-                  for i in range(max((len(x) for x in causes.values()),default=0))], tuple(range(3,len(headers),4)))
+                 [[value for items in causes.values() for value in
+                   ([items[i][k] for k in cause_fields] if i<len(items) else [None]*len(cause_fields))]
+                  for i in range(max((len(x) for x in causes.values()),default=0))],
+                 tuple(range(len(cause_fields)-1, len(headers), len(cause_fields))))
     _write_table(wb, "稽核口径", ["指标", "统计说明"], [
         ["基础范围", "排除产品或订单类型含换机、改的工单；流水号去重；安装结果为失败即撤单。"],
         ["归档月份", "跨月关联仅限同一上传批次；相邻月份需合并上传。"],
         ["区域下钻", "疑似抢单撤单和应转派但撤单在同一地市的授权范围内匹配，按原撤单区县统计。其他关联指标按当前地市或区县层级匹配。"],
         ["产品统计", "各产品独立统计，融合工单可能计入多个产品。"],
-        ["TOP排名", "区县撤单率≥25%。营业厅撤单率≥30%。装维冒高榜要求撤单率≥30%且总工单量≥10单。各原因装维榜同样要求总工单量≥10单，并按对应原因撤单数除以装维总工单量排名。"],
+        ["TOP排名", "区县撤单率≥25%。营业厅撤单率≥30%。装维榜按地市、区县和装维账号统计，总工单量须≥10单，账号为空的工单不参与装维榜。装维冒高榜要求撤单率≥30%。各原因装维榜的撤单量为对应原因撤单数，撤单率为该数量除以账号总工单量。"],
         *[[METRICS[k], v] for k,v in DEFINITIONS.items()]])
     data_access.returned(count)
     path = data_access.save_workbook(wb)

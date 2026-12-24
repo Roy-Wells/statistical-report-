@@ -17,7 +17,7 @@ const REASONS = ['建设原因（含FTTB）', '前台原因', '网络原因', '�
 type Metric = {name: string; total: number; failed: number; rate: number | null};
 type Reason = Omit<Metric, 'total'>;
 type Region = {city:string;county:string;total:number;success:number;failed:number;rate:number|null;highlight?:boolean;products:Metric[];reasons:Reason[];anomalies:Record<string,number>};
-type Rank = {city:string;county:string;name:string;identity?:string;total:number;failed:number;rate:number};
+type Rank = {city:string;county:string;name:string;total:number;failed:number;rate:number};
 type Report = {rows:Region[];total:Region;city:string;county:string;scope_label:string;metrics:Record<string,string>;rankings:{counties:Rank[];halls:Rank[];staff:Rank[];staff_causes:Record<string,Rank[]>}};
 type Run = {id:number;label:string;finished_at:string;months:{month:string;count:number}[]};
 type Context = {runs:Run[];can_import:boolean;scope_label:string;max_upload_bytes:number;metrics:Record<string,string>;definitions:Record<string,string>};
@@ -131,17 +131,26 @@ function RegionTables({data,onCity,onHit}:{data:Report;onCity:(city:string)=>voi
   </>;
 }
 
-function RankTable({rows,kind,compact=false}:{rows:Rank[];kind:string;compact?:boolean}){
-  const showName=kind!=='区县';const columns=['排名','地市','区县',...(showName?[kind]:[]),...(compact?[]:['工单总量','撤单数量']),'撤单率'];
-  return <div className="overflow-x-auto"><table className="w-full border-collapse text-sm"><thead><tr>{columns.map((x,i)=><th key={x} className={`${head} ${i<(showName?4:3)?'text-left':''}`}>{x}</th>)}</tr></thead><tbody className="divide-y divide-slate-100">{rows.map((r,i)=><tr key={`${r.city}/${r.county}/${r.name}/${r.identity||''}`}><td className={`${cell} text-left`}>{i+1}</td><td className={`${cell} text-left`}>{r.city}</td><td className={`${cell} text-left`}>{r.county}</td>{showName&&<td className="max-w-[220px] break-words px-4 py-3 text-left">{r.name||'—'}</td>}{!compact&&<><td className={cell}>{num(r.total)}</td><td className={cell}>{num(r.failed)}</td></>}<td className={`${cell} font-medium text-amber-700`}>{pct(r.rate)}</td></tr>)}{!rows.length&&<tr><td colSpan={columns.length} className="px-5 py-8 text-center text-sm text-slate-500">暂无符合条件的数据</td></tr>}</tbody></table></div>;
+function RankTable({rows,kind}:{rows:Rank[];kind:'区县'|'营业厅'|'装维账号'}){
+  const showName=kind!=='区县';
+  const columns=['排名','地市','区县',...(showName?[kind]:[]),'工单总量','撤单量','撤单率'];
+  return <div className="overflow-x-auto"><table className="w-full border-collapse text-sm">
+    <thead><tr>{columns.map((label,i)=><th key={label} className={`${head} ${i<(showName?4:3)?'text-left':''}`}>{label}</th>)}</tr></thead>
+    <tbody className="divide-y divide-slate-100">{rows.map((r,i)=><tr key={`${r.city}/${r.county}/${r.name}`}>
+      <td className={`${cell} text-left`}>{i+1}</td><td className={`${cell} text-left`}>{r.city}</td><td className={`${cell} text-left`}>{r.county}</td>
+      {showName&&<td className="max-w-[220px] break-words px-4 py-3 text-left">{r.name||'—'}</td>}
+      <td className={cell}>{num(r.total)}</td><td className={cell}>{num(r.failed)}</td>
+      <td className={`${cell} font-medium text-amber-700`}>{pct(r.rate)}</td>
+    </tr>)}{!rows.length&&<tr><td colSpan={columns.length} className="px-5 py-8 text-center text-sm text-slate-500">暂无符合条件的数据</td></tr>}</tbody>
+  </table></div>;
 }
 
 function Rankings({data}:{data:Report}){
   return <div className="space-y-4"><div className="flex flex-wrap items-center justify-between gap-2"><h2 className="text-lg font-semibold text-slate-900">撤单排名</h2><span className="text-sm text-slate-500">统计范围：{data.scope_label} · {data.city?'排名不随区县下钻变动':'按归档月份'}</span></div>
     <Section title="撤单率冒高区县 TOP10（≥25%）"><RankTable rows={data.rankings.counties} kind="区县"/></Section>
     <Section title="撤单率冒高营业厅 TOP10（≥30%）"><RankTable rows={data.rankings.halls} kind="营业厅"/></Section>
-    <Section title="撤单率冒高装维 TOP20（≥30%）" subtitle="仅统计总工单量≥10单的装维人员。"><RankTable rows={data.rankings.staff} kind="装维人员"/></Section>
-    <Section title="各类撤单原因装维 TOP10" subtitle="仅统计总工单量≥10单的装维人员。各类原因撤单率 = 该原因撤单量 ÷ 装维总工单量。"><div className="grid gap-4 p-4 xl:grid-cols-2">{Object.entries(data.rankings.staff_causes).map(([cause,rows])=><div key={cause} className="min-w-0 rounded-lg border border-slate-200"><h3 className="border-b border-slate-100 px-4 py-3 text-sm font-semibold text-slate-800">{cause}</h3><RankTable rows={rows} kind="装维人员" compact/></div>)}</div></Section>
+    <Section title="撤单率冒高装维 TOP20（≥30%）" subtitle="仅统计总工单量≥10单的装维账号。"><RankTable rows={data.rankings.staff} kind="装维账号"/></Section>
+    <Section title="各类撤单原因装维 TOP10" subtitle="仅统计总工单量≥10单的装维账号。撤单量为该原因的撤单数，撤单率为该数量除以账号总工单量。"><div className="grid gap-4 p-4 2xl:grid-cols-2">{Object.entries(data.rankings.staff_causes).map(([cause,rows])=><div key={cause} className="min-w-0 rounded-lg border border-slate-200"><h3 className="border-b border-slate-100 px-4 py-3 text-sm font-semibold text-slate-800">{cause}</h3><RankTable rows={rows} kind="装维账号"/></div>)}</div></Section>
   </div>;
 }
 
