@@ -138,10 +138,10 @@ function RankTable({rows,kind,compact=false}:{rows:Rank[];kind:string;compact?:b
 
 function Rankings({data}:{data:Report}){
   return <div className="space-y-4"><div className="flex flex-wrap items-center justify-between gap-2"><h2 className="text-lg font-semibold text-slate-900">撤单排名</h2><span className="text-sm text-slate-500">统计范围：{data.scope_label} · {data.city?'排名不随区县下钻变动':'按归档月份'}</span></div>
-    <Section title="撤单率冒高区县 TOP10（≥30%）"><RankTable rows={data.rankings.counties} kind="区县"/></Section>
+    <Section title="撤单率冒高区县 TOP10（≥25%）"><RankTable rows={data.rankings.counties} kind="区县"/></Section>
     <Section title="撤单率冒高营业厅 TOP10（≥30%）"><RankTable rows={data.rankings.halls} kind="营业厅"/></Section>
-    <Section title="撤单率冒高装维 TOP20（≥30%）"><RankTable rows={data.rankings.staff} kind="装维人员"/></Section>
-    <Section title="各类撤单原因装维 TOP10" subtitle="各类原因撤单率 = 该原因撤单量 ÷ 装维总工单量。"><div className="grid gap-4 p-4 xl:grid-cols-2">{Object.entries(data.rankings.staff_causes).map(([cause,rows])=><div key={cause} className="min-w-0 rounded-lg border border-slate-200"><h3 className="border-b border-slate-100 px-4 py-3 text-sm font-semibold text-slate-800">{cause}</h3><RankTable rows={rows} kind="装维人员" compact/></div>)}</div></Section>
+    <Section title="撤单率冒高装维 TOP20（≥30%）" subtitle="仅统计总工单量≥10单的装维人员。"><RankTable rows={data.rankings.staff} kind="装维人员"/></Section>
+    <Section title="各类撤单原因装维 TOP10" subtitle="仅统计总工单量≥10单的装维人员。各类原因撤单率 = 该原因撤单量 ÷ 装维总工单量。"><div className="grid gap-4 p-4 xl:grid-cols-2">{Object.entries(data.rankings.staff_causes).map(([cause,rows])=><div key={cause} className="min-w-0 rounded-lg border border-slate-200"><h3 className="border-b border-slate-100 px-4 py-3 text-sm font-semibold text-slate-800">{cause}</h3><RankTable rows={rows} kind="装维人员" compact/></div>)}</div></Section>
   </div>;
 }
 
@@ -179,7 +179,7 @@ export default function CancellationAudit(){
     </div>
     {context.error&&<Notice error>{context.error}</Notice>}{exportError&&<Notice error>{exportError}</Notice>}
     {tab==='import'&&ctx?.can_import&&<ImportPanel ctx={ctx} onReady={ready}/>}
-    {tab==='definitions'&&ctx&&<Section title="撤单稽核口径"><div className="divide-y divide-slate-100 text-sm"><div className="space-y-2 p-5 text-slate-700"><p>基础范围：剔除 Pboss 产品类型或订单类型含“换机”“改”的工单，流水号去重；安装结果为失败即撤单。</p><p>归档月份按归档时间；跨月关联仅使用同一上传批次内的数据。产品独立统计，TOP 榜按撤单率 ≥30% 排序。</p><p>业务类型字段缺失时使用 pboss 订单类型。其他原因包括其他原因及未归类原因。无可用分母时撤单率显示为“—”。</p></div>{Object.entries(ctx.definitions).map(([k,v])=><div key={k} className="grid gap-2 p-5 sm:grid-cols-[minmax(200px,.5fr)_1fr]"><h3 className="font-medium text-slate-900">{ctx.metrics[k]}</h3><p className="leading-6 text-slate-600">{v}</p></div>)}</div></Section>}
+    {tab==='definitions'&&ctx&&<Section title="撤单稽核口径"><div className="divide-y divide-slate-100 text-sm"><div className="space-y-2 p-5 text-slate-700"><p>基础范围：剔除 Pboss 产品类型或订单类型含“换机”“改”的工单，流水号去重；安装结果为失败即撤单。</p><p>归档月份按归档时间，跨月关联仅使用同一上传批次内的数据。各产品独立统计。</p><p>冒高榜门槛为区县撤单率≥25%，营业厅撤单率≥30%，装维撤单率≥30%。装维冒高榜和各原因装维榜均要求总工单量≥10单。</p><p>业务类型字段缺失时使用 pboss 订单类型。其他原因包括其他原因及未归类原因。无可用分母时撤单率显示为“—”。</p></div>{Object.entries(ctx.definitions).map(([k,v])=><div key={k} className="grid gap-2 p-5 sm:grid-cols-[minmax(200px,.5fr)_1fr]"><h3 className="font-medium text-slate-900">{ctx.metrics[k]}</h3><p className="leading-6 text-slate-600">{v}</p></div>)}</div></Section>}
     {tab==='report'&&ctx&&!run&&<section className={`${panel} p-10 text-center`}><FileSpreadsheet className="mx-auto mb-4 text-slate-400" size={36}/><h2 className="font-semibold text-slate-900">暂无可用撤单稽核数据</h2><p className="mt-2 text-sm text-slate-500">{ctx.can_import?'上传工单明细 Excel 后自动生成报表。':'请联系管理员导入工单数据。'}</p>{ctx.can_import&&<Button className="mt-4" onClick={()=>setTab('import')}><UploadCloud size={16}/>导入工单</Button>}</section>}
     {tab==='report'&&run&&selectedMonth&&<>
       <Notice>当前结果为稽核线索，不直接作为违规定性。匹配仅使用当前上传批次；跨月回捞需要一并提供相邻月份工单，脱敏接入号码可能影响准确性。</Notice>

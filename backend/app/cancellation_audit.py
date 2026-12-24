@@ -267,7 +267,7 @@ def _rankings(conn, scope, run, month):
     # TOP rankings stay provincial (or within the reader's authorized scope),
     # even when the four geographic tables are drilled down to a county.
     cte, args = _cte(scope, run, month)
-    def ranked(field, limit, threshold=True, reason=None):
+    def ranked(field, limit, *, min_rate=30, min_orders=1, reason=None):
         # Keep separate identities with the same display name in different regions.
         # Staff is labeled by name, keyed by account when present (name fallback).
         if field == "staff":
@@ -279,14 +279,18 @@ def _rankings(conn, scope, run, month):
             name = field + " AS name"
             extra = ""
             group = f"city,county,{field}" if field != "county" else "city,county"
-        flag = "result=0" if reason is None else f"result=0 AND reason='{reason}'"
+        flag = "result=0" if reason is None else "result=0 AND reason=?"
+        params = [*args] if reason is None else [*args, reason]
         sql = (cte + f"SELECT city,county,{name}{extra},COUNT(*) total,SUM(CASE WHEN {flag} THEN 1 ELSE 0 END) failed "
                f"FROM current_rows WHERE {field}<>'' GROUP BY {group} "
-               + ("HAVING failed*10>=total*3 " if threshold else "HAVING failed>0 ")
-               + "ORDER BY failed*1.0/total DESC,failed DESC,city,county,name LIMIT ?")
-        return [dict(r) | {"rate": _rate(r["failed"], r["total"])} for r in conn.execute(sql, [*args, limit])]
-    return {"counties": ranked("county", 10), "halls": ranked("hall", 10), "staff": ranked("staff", 20),
-            "staff_causes": {reason: ranked("staff", 10, False, reason) for reason in ("前台原因", "用户原因", "网络原因", "建设原因")}}
+               "HAVING total>=? AND failed>0 AND failed*100>=total*? "
+               "ORDER BY failed*1.0/total DESC,failed DESC,city,county,name LIMIT ?")
+        return [dict(r) | {"rate": _rate(r["failed"], r["total"])}
+                for r in conn.execute(sql, [*params, min_orders, min_rate, limit])]
+    return {"counties": ranked("county", 10, min_rate=25), "halls": ranked("hall", 10),
+            "staff": ranked("staff", 20, min_orders=10),
+            "staff_causes": {reason: ranked("staff", 10, min_rate=0, min_orders=10, reason=reason)
+                             for reason in ("前台原因", "用户原因", "网络原因", "建设原因")}}
 
 
 def summary(user, run, month, city="", county=""):
@@ -428,7 +432,7 @@ def export_workbook(user, run, month, city="", county=""):
         ["归档月份", "跨月关联仅限同一上传批次；相邻月份需合并上传。"],
         ["区域下钻", "疑似抢单撤单和应转派但撤单在同一地市的授权范围内匹配，按原撤单区县统计。其他关联指标按当前地市或区县层级匹配。"],
         ["产品统计", "各产品独立统计，融合工单可能计入多个产品。"],
-        ["TOP排名", "撤单率≥30%；分原因装维排名按对应原因撤单数除以装维总工单量。"],
+        ["TOP排名", "区县撤单率≥25%。营业厅撤单率≥30%。装维冒高榜要求撤单率≥30%且总工单量≥10单。各原因装维榜同样要求总工单量≥10单，并按对应原因撤单数除以装维总工单量排名。"],
         *[[METRICS[k], v] for k,v in DEFINITIONS.items()]])
     data_access.returned(count)
     path = data_access.save_workbook(wb)

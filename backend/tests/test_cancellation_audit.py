@@ -220,6 +220,51 @@ class CancellationAudit(unittest.TestCase):
         self.assertEqual(report["total"]["anomalies"]["repeat3"],1)
         self.assertEqual(audit.hits(ADMIN,job["id"],MONTH,"repeat3")["items"][0]["group_count"],4)
 
+    def test_ranking_thresholds_and_minimum_staff_workload(self):
+        causes = ["前台原因", "用户原因", "网络原因", "建设原因"]
+
+        def orders(code, county, total, failures):
+            return [order(f"{code}-{i}", county=county, hall=code, staff=code, account=code,
+                          result="失败" if i < len(failures) else "成功",
+                          reason=failures[i] if i < len(failures) else "") for i in range(total)]
+
+        rows = [*orders("COUNTY-25", "区县25%", 4, ["用户原因"]),
+                *orders("COUNTY-24", "区县24%", 25, ["用户原因"] * 6),
+                *orders("STAFF-9", "装维测试区", 9, causes),
+                *orders("STAFF-10", "装维测试区", 10, causes),
+                *orders("HALL-30", "装维测试区", 10, ["用户原因"] * 3),
+                *orders("CAUSE-20", "装维测试区", 10, ["建设原因"] * 2)]
+        job = self.upload(rows)
+        self.assertEqual(job["status"], "succeeded", job.get("error"))
+        run = job["id"]
+        rankings = audit.summary(ADMIN, run, MONTH)["rankings"]
+        counties = {row["county"]: row["rate"] for row in rankings["counties"]}
+        self.assertEqual(counties["区县25%"], .25)
+        self.assertNotIn("区县24%", counties)
+        self.assertEqual({row["name"] for row in rankings["halls"]}, {"STAFF-9", "STAFF-10", "HALL-30"})
+        self.assertEqual({row["name"]: (row["total"], row["rate"]) for row in rankings["staff"]},
+                         {"STAFF-10": (10, .4), "HALL-30": (10, .3)})
+        for cause in causes:
+            with self.subTest(cause=cause):
+                ranked = {row["name"]: (row["total"], row["rate"]) for row in rankings["staff_causes"][cause]}
+                self.assertEqual(ranked["STAFF-10"], (10, .1))
+                self.assertNotIn("STAFF-9", ranked)
+        self.assertIn("CAUSE-20", {row["name"] for row in rankings["staff_causes"]["建设原因"]})
+
+        path, _, _ = audit.export_workbook(ADMIN, run, MONTH)
+        try:
+            with path.open("rb") as stream:
+                book = load_workbook(stream, read_only=True)
+                try:
+                    self.assertIn("区县25%", [row[2] for row in book["冒高区县TOP10"].values])
+                    self.assertNotIn("STAFF-9", [row[3] for row in book["冒高装维TOP20"].values])
+                    self.assertNotIn("STAFF-9", {value for row in book["各类撤单原因装维TOP10"].values for value in row})
+                    self.assertIn("区县撤单率≥25%", dict(book["稽核口径"].values)["TOP排名"])
+                finally:
+                    book.close()
+        finally:
+            path.unlink(missing_ok=True)
+
 
 class CancellationAPI(unittest.TestCase):
     def test_auth_upload_background_report_export(self):
