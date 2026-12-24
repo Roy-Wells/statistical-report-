@@ -33,7 +33,7 @@ DEFINITIONS = {
     "repeat3": "同地市（下钻时同区县）、同接入号码、同产品及订单类型，归档月内至少3张失败工单，按组合计数。",
     "recovered": "撤单归档后存在同接入号码、同产品、同订单类型的成功归档工单，按接入号码去重计数。",
     "near_deadline": "最后一次上门安装结束时间处于完成时限前1小时内（含边界）。",
-    "grab": "撤单归档后48小时内存在同接入号码、同产品、同订单类型的成功归档工单，按撤单流水号去重。",
+    "grab": "在同地市内，撤单归档后48小时内（含边界）存在同接入号码、同产品类型、同订单类型的成功归档工单，且两单受理营业厅名称均有值、名称不同。按撤单流水号去重，区县按原撤单归属统计。",
     "transfer": "满足疑似抢单撤单条件，且原单、成功单的有效装维账号不同，按撤单流水号去重。",
     "resource": "建设或网络原因撤单前，在同安装地址、同产品、同接入方式已有安装成功工单，按撤单流水号去重。成功单的最后一次上门安装结束时间须早于撤单的该时间。",
 }
@@ -192,11 +192,15 @@ def _sum(rows, label):
 
 
 def _cte(scope, run, month, city="", county=""):
-    where, args = _filter(scope, run, city, county)
+    authorize_region(scope, city, county)
+    where, args = _filter(scope, run, city)
     # All months in this upload are available for historical / subsequent matches.
+    # County drill-down limits the original cancellation, not the citywide search for a later order.
+    main_county = " AND county=?" if county else ""
     return (f"WITH eligible AS NOT MATERIALIZED (SELECT * FROM cancellation_orders WHERE {where}), "
-            "current_rows AS NOT MATERIALIZED (SELECT * FROM eligible WHERE month=?), "
-            "failed AS NOT MATERIALIZED (SELECT * FROM current_rows WHERE result=0) ", [*args, month])
+            f"current_rows AS NOT MATERIALIZED (SELECT * FROM eligible WHERE month=?{main_county}), "
+            "failed AS NOT MATERIALIZED (SELECT * FROM current_rows WHERE result=0) ",
+            [*args, month, *([county] if county else [])])
 
 
 def _pair_conditions(metric, by_county):
@@ -205,7 +209,9 @@ def _pair_conditions(metric, by_county):
     if metric == "recovered":
         return f"{region} AND {valid_number} AND s.order_type=f.order_type AND s.archived>f.archived"
     if metric in {"grab", "transfer"}:
-        condition = f"{region} AND {valid_number} AND s.order_type=f.order_type AND s.archived>f.archived AND s.archived<=f.archived+172800"
+        condition = (f"s.city=f.city AND {valid_number} AND s.order_type=f.order_type "
+                     "AND s.archived>f.archived AND s.archived<=f.archived+172800 "
+                     "AND f.hall<>'' AND s.hall<>'' AND s.hall<>f.hall")
         if metric == "transfer":
             condition += " AND f.account<>'' AND s.account<>'' AND s.account<>f.account"
         return condition
@@ -420,7 +426,7 @@ def export_workbook(user, run, month, city="", county=""):
     _write_table(wb, "稽核口径", ["指标", "统计说明"], [
         ["基础范围", "排除产品或订单类型含换机、改的工单；流水号去重；安装结果为失败即撤单。"],
         ["归档月份", "跨月关联仅限同一上传批次；相邻月份需合并上传。"],
-        ["区域下钻", "地市和区县独立匹配，跨区县关联可能导致异常指标不可直接加总。"],
+        ["区域下钻", "疑似抢单撤单和应转派但撤单在同一地市的授权范围内匹配，按原撤单区县统计。其他关联指标按当前地市或区县层级匹配。"],
         ["产品统计", "各产品独立统计，融合工单可能计入多个产品。"],
         ["TOP排名", "撤单率≥30%；分原因装维排名按对应原因撤单数除以装维总工单量。"],
         *[[METRICS[k], v] for k,v in DEFINITIONS.items()]])

@@ -79,7 +79,7 @@ class CancellationAudit(unittest.TestCase):
         return [
             order("F1",number="TEST-N1",order_type="新装+HITV",archived="2026-11-05 12:00:00",ended="2026-11-05 11:00:00",deadline="2026-11-05 12:00:00"),
             order("F2",number="TEST-N1",order_type="新装+HITV",archived="2026-11-06 12:00:00",ended="2026-11-06 12:01:00",deadline="2026-11-06 12:00:00"),
-            order("S1",number="TEST-N1",order_type="新装+HITV",result="成功",archived="2026-11-07 12:00:00",account="TEST-B",staff="测试装维乙"),
+            order("S1",number="TEST-N1",order_type="新装+HITV",result="成功",archived="2026-11-07 12:00:00",hall="测试营业厅乙",account="TEST-B",staff="测试装维乙"),
             order("F3",number="TEST-N2",product="FTTR光猫新装",order_type="FTTR主从光猫新装"),
             order("F4",number="TEST-N2",product="FTTR光猫新装",order_type="FTTR主从光猫新装"),
             order("F5",number="TEST-N2",product="FTTR光猫新装",order_type="FTTR主从光猫新装"),
@@ -140,6 +140,10 @@ class CancellationAudit(unittest.TestCase):
             book=load_workbook(BytesIO(path.read_bytes()),read_only=True)
             self.assertEqual(len(book.sheetnames),9)
             self.assertEqual(book["整体撤单情况"].cell(4,2).value,13)
+            anomalies = list(book["撤单异常情况"].values)
+            self.assertEqual(anomalies[-1][anomalies[0].index("疑似抢单撤单")], 2)
+            definitions = dict(book["稽核口径"].values)
+            self.assertIn("受理营业厅名称均有值、名称不同", definitions["疑似抢单撤单"])
             book.close()
         finally:
             path.unlink(missing_ok=True)
@@ -154,12 +158,56 @@ class CancellationAudit(unittest.TestCase):
         self.assertEqual(audit.context(ADMIN)["runs"],[])
 
     def test_county_scope_blocks_cross_county_evidence(self):
-        job=self.upload([order("A",number="TEST-1"),order("B",number="TEST-1",county="西湖区",result="成功",archived="2026-11-06 12:00:00",account="TEST-B")])
+        job=self.upload([order("A",number="TEST-1"),order("B",number="TEST-1",county="西湖区",result="成功",archived="2026-11-06 12:00:00",hall="测试营业厅乙",account="TEST-B")])
         self.assertEqual(job["status"],"succeeded")
+        drill = audit.hits(CITY, job["id"], MONTH, "grab", "南昌市", "东湖区")
+        self.assertEqual(drill["total"], 1)
+        self.assertEqual(drill["items"][0]["related"][0]["county"], "西湖区")
         with patch.object(audit,"scope_for",return_value=RowScope("restricted","地市",("南昌市",),"区县",("东湖区",))):
             report=audit.summary({"role":"viewer"},job["id"],MONTH)
             self.assertEqual(report["total"]["anomalies"]["grab"],0)
             self.assertEqual(audit.hits({"role":"viewer"},job["id"],MONTH,"grab")["total"],0)
+
+    def test_grab_matches_different_halls_in_same_city_within_48_hours(self):
+        rows = [
+            order("MATCH", number="TEST-MATCH", archived="2026-11-30 12:00:00"),
+            order("SAME-HALL", number="TEST-MATCH", result="成功", archived="2026-11-30 14:00:00"),
+            order("GOOD", number="TEST-MATCH", county="西湖区", result="成功", hall="测试营业厅乙",
+                  archived="2026-12-02 12:00:00"),
+            order("GOOD-2", number="TEST-MATCH", result="成功", hall="测试营业厅丙", account="TEST-B",
+                  archived="2026-12-02 12:00:00"),
+        ]
+        cases = [
+            ({}, {"hall":"测试营业厅"}),
+            ({}, {"hall":""}),
+            ({"hall":""}, {}),
+            ({}, {"city":"九江", "county":"浔阳区"}),
+            ({}, {"archived":"2026-12-02 12:00:01"}),
+            ({}, {"archived":"2026-11-30 12:00:00"}),
+            ({}, {"order_type":"移机"}),
+            ({}, {"product":"IPTV业务"}),
+            ({"order_type":"新装换机"}, {"order_type":"新装换机"}),
+            ({"product":"光改业务"}, {"product":"光改业务"}),
+        ]
+        for i, (failed_fields, success_fields) in enumerate(cases):
+            number = f"TEST-NONMATCH-{i}"
+            rows.append(order(f"FAIL-{i}", number=number, archived="2026-11-30 12:00:00", **failed_fields))
+            success = {"result":"成功", "hall":"测试营业厅乙", "archived":"2026-12-01 12:00:00"}
+            rows.append(order(f"SUCCESS-{i}", number=number, **(success | success_fields)))
+        job = self.upload(rows)
+        self.assertEqual(job["status"], "succeeded", job.get("error"))
+        self.assertEqual(job["metadata"]["counts"]["excluded"], 4)
+        run = job["id"]
+        for city, county in (("", ""), ("南昌市", ""), ("南昌市", "东湖区")):
+            with self.subTest(city=city, county=county):
+                summary = audit.summary(ADMIN, run, MONTH, city, county)["total"]["anomalies"]
+                self.assertEqual((summary["grab"], summary["transfer"]), (1, 1))
+                grab = audit.hits(ADMIN, run, MONTH, "grab", city, county)
+                self.assertEqual(grab["total"], 1)
+                self.assertEqual(grab["items"][0]["serial"], "MATCH")
+                self.assertEqual(grab["items"][0]["related"][0]["serial"], "GOOD")
+                transfer = audit.hits(ADMIN, run, MONTH, "transfer", city, county)
+                self.assertEqual(transfer["items"][0]["related"][0]["serial"], "GOOD-2")
 
     def test_rank_threshold_and_repeat_four(self):
         rows=[order(f"TH-{i}", result="失败" if i<3 else "成功", hall="阈值测试厅") for i in range(10)]
