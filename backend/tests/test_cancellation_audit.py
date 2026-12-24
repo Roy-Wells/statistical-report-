@@ -5,7 +5,9 @@ import tempfile
 import unittest
 import os
 import secrets
+import sqlite3
 import time
+from contextlib import contextmanager
 from io import BytesIO
 from pathlib import Path
 from unittest.mock import patch
@@ -207,6 +209,57 @@ class CancellationAudit(unittest.TestCase):
             report=audit.summary({"role":"viewer"},job["id"],MONTH)
             self.assertEqual(report["total"]["anomalies"]["grab"],0)
             self.assertEqual(audit.hits({"role":"viewer"},job["id"],MONTH,"grab")["total"],0)
+
+    def test_published_reports_read_only_saved_data_with_current_county_scope(self):
+        rows = [
+            order("EAST", number="SAME", reason="网络原因", address="合成共享地址"),
+            order("WEST", number="SAME", county="西湖区"),
+            order("THIRD", number="SAME", county="青山湖区"),
+            order("LATER", number="SAME", county="西湖区", result="成功", hall="测试营业厅乙",
+                  archived="2026-11-06 12:00:00"),
+            order("EARLIER", county="西湖区", result="成功", address="合成共享地址",
+                  archived="2026-11-04 12:00:00", ended="2026-11-04 11:00:00"),
+        ]
+        job = self.upload(rows)
+        self.assertEqual(job["status"], "succeeded", job.get("error"))
+        run = job["id"]
+        # Simulate a batch published before fixed summaries existed.
+        with db.connection(path=audit.db_path()) as conn:
+            for name in ("months", "regions", "ranks", "repeats", "matches"):
+                conn.execute(f"DELETE FROM cancellation_report_{name} WHERE run_id=?", (run,))
+        audit.initialize()
+        connection = db.connection
+
+        @contextmanager
+        def report_connection(**options):
+            with connection(**options) as conn:
+                if options.get("path") == audit.db_path():
+                    conn.set_authorizer(lambda action, table, *_:
+                        sqlite3.SQLITE_DENY if action==sqlite3.SQLITE_READ and table=="cancellation_orders" else sqlite3.SQLITE_OK)
+                yield conn
+
+        viewer = {"role":"viewer"}
+        with patch.object(db,"connection",report_connection):
+            self.assertEqual(audit.summary(ADMIN,run,MONTH)["total"]["anomalies"]["repeat3"], 1)
+            for counties, expected in [(("东湖区",), (0,0,0,0)), (("东湖区","西湖区"), (1,1,2,1))]:
+                with self.subTest(counties=counties), patch.object(audit,"scope_for",return_value=RowScope(
+                        "restricted","地市",("南昌市",),"区县",counties)):
+                    current = audit.summary(viewer,run,MONTH)["total"]["anomalies"]
+                    self.assertEqual(tuple(current[key] for key in ("repeat2","recovered","grab","resource")), expected)
+                    city = audit.summary(viewer,run,MONTH,"南昌市")
+                    self.assertEqual({r["county"] for r in city["rows"]}, set(counties))
+                    self.assertEqual(audit.context(viewer)["runs"][0]["months"][0]["count"], 1 if len(counties)==1 else 4)
+            path, _, _ = audit.export_workbook(ADMIN,run,MONTH)
+            try:
+                with path.open("rb") as stream:
+                    book = load_workbook(stream,read_only=True)
+                    try:
+                        sample = book["整体撤单情况"]["B2"]
+                        self.assertEqual((sample.alignment.horizontal,sample.alignment.vertical), ("center","center"))
+                    finally:
+                        book.close()
+            finally:
+                path.unlink()
 
     def test_grab_matches_different_halls_in_same_city_within_48_hours(self):
         rows = [

@@ -8,8 +8,8 @@ import { api, download } from '@/lib/api';
 const BASE = '/cancellation-audit';
 const panel = 'min-w-0 rounded-xl border border-slate-200 bg-white';
 const field = 'min-h-10 min-w-0 rounded-lg border border-slate-200 bg-white px-3 text-sm text-slate-700';
-const cell = 'whitespace-nowrap px-4 py-3 text-right tabular-nums';
-const head = 'whitespace-nowrap border-b border-slate-200 bg-slate-50 px-4 py-3 text-right font-medium text-slate-600';
+const cell = 'whitespace-nowrap px-4 py-3 text-center align-middle tabular-nums';
+const head = 'whitespace-nowrap border-b border-slate-200 bg-slate-50 px-4 py-3 text-center align-middle font-medium text-slate-600';
 const num = (v: number) => v.toLocaleString('zh-CN');
 const pct = (v: number | null) => v == null ? '—' : `${(v*100).toFixed(2)}%`;
 const PRODUCTS = ['宽带', '机顶盒', '安防', '组网', 'FTTR', '其他'];
@@ -88,7 +88,7 @@ function ImportPanel({ctx,onReady}:{ctx:Context;onReady:(id:number)=>void}) {
     <div className="space-y-3 p-5"><h3 className="text-sm font-semibold text-slate-900">导入任务与历史记录</h3>
       {!jobs.length&&<p className="text-sm text-slate-500">暂无导入记录</p>}
       {jobs.map(j=><details key={j.id} className="rounded-lg border border-slate-200 p-3" open={j.status==='running'||j.status==='failed'}>
-        <summary className="flex cursor-pointer flex-wrap items-center justify-between gap-2 text-sm"><span className="min-w-0 break-all font-medium text-slate-800">{j.filename}</span><span className={j.status==='failed'?'text-red-700':j.status==='succeeded'?'text-emerald-700':'text-blue-700'}>{({queued:'等待处理',reading:'正在读取并校验',running:'处理中',succeeded:'处理完成',failed:'处理失败'} as Record<string,string>)[j.stage]||j.status}</span></summary>
+        <summary className="flex cursor-pointer flex-wrap items-center justify-between gap-2 text-sm"><span className="min-w-0 break-all font-medium text-slate-800">{j.filename}</span><span className={j.status==='failed'?'text-red-700':j.status==='succeeded'?'text-emerald-700':'text-blue-700'}>{({queued:'等待处理',reading:'正在校验并生成报表',running:'处理中',succeeded:'处理完成',failed:'处理失败'} as Record<string,string>)[j.stage]||j.status}</span></summary>
         <p className="mt-2 text-xs text-slate-500">提交时间：{j.created_at}</p>
         {j.error&&<p className="mt-2 text-sm text-red-700">{j.error}</p>}
         {j.metadata&&<div className="mt-3 space-y-2 text-sm text-slate-700">
@@ -97,7 +97,7 @@ function ImportPanel({ctx,onReady}:{ctx:Context;onReady:(id:number)=>void}) {
           <p>接入号码去重 {num(j.metadata.distinct_numbers)} 个 · 单个号码最大工单数 {num(j.metadata.maximum_number_frequency)} 单</p>
           {!!j.metadata.counts.masked_number&&<Notice>检测到含掩码字符的接入号码，同账号匹配结果可能偏高。</Notice>}
           {!!Object.entries(j.metadata.counts).some(([k,v])=>k.startsWith('missing_')&&v>0)&&<p className="text-amber-800">部分工单缺少匹配字段，对应异常规则无法判定；这些工单仍参与基础总量统计。</p>}
-          <div className="overflow-x-auto"><table className="w-full text-sm"><thead><tr><th className="py-2 text-left">工作表</th><th className="py-2 text-left">状态</th><th className="py-2 text-right">有效工单</th></tr></thead><tbody>{j.metadata.sheets.map(s=><tr key={s.sheet} className="border-t border-slate-100"><td className="py-2">{s.sheet}</td><td className="py-2">{s.status==='imported'?'已导入':`跳过：${s.reason}`}</td><td className="py-2 text-right">{num(s.rows)}</td></tr>)}</tbody></table></div>
+          <div className="overflow-x-auto"><table className="w-full text-center text-sm"><thead><tr><th className="py-2 text-center">工作表</th><th className="py-2 text-center">状态</th><th className="py-2 text-center">有效工单</th></tr></thead><tbody>{j.metadata.sheets.map(s=><tr key={s.sheet} className="border-t border-slate-100"><td className="py-2">{s.sheet}</td><td className="py-2">{s.status==='imported'?'已导入':`跳过：${s.reason}`}</td><td className="py-2 text-center">{num(s.rows)}</td></tr>)}</tbody></table></div>
         </div>}
       </details>)}
     </div>
@@ -108,7 +108,7 @@ function Section({title,children,subtitle}:{title:string;children:ReactNode;subt
   return <section className={panel}><div className="border-b border-slate-100 px-5 py-4"><h2 className="font-semibold text-slate-900">{title}</h2>{subtitle&&<p className="mt-1 text-xs text-slate-500">{subtitle}</p>}</div>{children}</section>;
 }
 function RowName({row,onCity,footer=false}:{row:Region;onCity:(city:string)=>void;footer?:boolean}){
-  return <td className={`sticky left-0 z-10 whitespace-nowrap px-4 py-3 text-left ${footer?'bg-blue-50 font-semibold':'bg-white'}`}>{footer?row.city:row.county||<button className="font-medium text-blue-700 hover:underline" onClick={()=>onCity(row.city)}>{row.city}</button>}</td>;
+  return <td className={`sticky left-0 z-10 whitespace-nowrap px-4 py-3 text-center ${footer?'bg-blue-50 font-semibold':'bg-white'}`}>{footer?row.city:row.county||<button className="font-medium text-blue-700 hover:underline" onClick={()=>onCity(row.city)}>{row.city}</button>}</td>;
 }
 function RegionTables({data,onCity,onHit}:{data:Report;onCity:(city:string)=>void;onHit:(s:Selection)=>void}){
   const labels=Object.entries(data.metrics);
@@ -117,16 +117,16 @@ function RegionTables({data,onCity,onHit}:{data:Report;onCity:(city:string)=>voi
   return <>
     <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">{([['装移机工单总量',num(data.total.total)],['安装成功',num(data.total.success)],['安装失败 / 撤单',num(data.total.failed)],['撤单率',pct(data.total.rate)]] as const).map(([label,value],i)=><div key={label} className={`${panel} p-4`}><p className="text-sm text-slate-500">{label}</p><p className={`mt-2 text-2xl font-semibold tabular-nums ${i>=2?'text-amber-700':'text-slate-900'}`}>{value}</p></div>)}</div>
     <Section title="各地市整体撤单情况" subtitle="撤单率前三名标红，点击地市可下钻区县。">
-      <div className="overflow-x-auto"><table className="w-full border-collapse text-sm"><thead><tr>{[first,'装移机工单总量','安装成功装移机工单量','安装失败装移机工单量','撤单率'].map((x,i)=><th key={x} className={`${head} ${i===0?'text-left':''}`}>{x}</th>)}</tr></thead>{regionRows((r,f)=><><RowName row={r} footer={f} onCity={onCity}/><td className={cell}>{num(r.total)}</td><td className={cell}>{num(r.success)}</td><td className={cell}>{num(r.failed)}</td><td className={`${cell} ${r.highlight?'font-semibold text-red-600':''}`}>{pct(r.rate)}</td></>)}</table></div>
+      <div className="overflow-x-auto"><table className="w-full border-collapse text-sm"><thead><tr>{[first,'装移机工单总量','安装成功装移机工单量','安装失败装移机工单量','撤单率'].map(x=><th key={x} className={head}>{x}</th>)}</tr></thead>{regionRows((r,f)=><><RowName row={r} footer={f} onCity={onCity}/><td className={cell}>{num(r.total)}</td><td className={cell}>{num(r.success)}</td><td className={cell}>{num(r.failed)}</td><td className={`${cell} ${r.highlight?'font-semibold text-red-600':''}`}>{pct(r.rate)}</td></>)}</table></div>
     </Section>
     <Section title="各地市分产品撤单情况" subtitle="产品口径独立统计；融合订单可能计入多个产品，整体仍按流水号去重。">
-      <div className="overflow-x-auto"><table className="w-full border-collapse text-sm"><thead><tr><th rowSpan={2} className={`${head} sticky left-0 z-20 text-left`}>{first}</th>{PRODUCTS.map(p=><th key={p} colSpan={3} className={`${head} border-l border-slate-200 text-center`}>{p}</th>)}</tr><tr>{PRODUCTS.flatMap(p=>['总工单量','安装失败工单量','撤单率'].map((v,i)=><th key={`${p}${v}`} className={`${head} ${i===0?'border-l border-slate-200':''}`}>{v}</th>))}</tr></thead>{regionRows((r,f)=><><RowName row={r} footer={f} onCity={onCity}/>{r.products.flatMap(p=>[<td key={`${p.name}t`} className={`${cell} border-l border-slate-100`}>{num(p.total)}</td>,<td key={`${p.name}f`} className={cell}>{num(p.failed)}</td>,<td key={`${p.name}r`} className={cell}>{pct(p.rate)}</td>])}</>)}</table></div>
+      <div className="overflow-x-auto"><table className="w-full border-collapse text-sm"><thead><tr><th rowSpan={2} className={`${head} sticky left-0 z-20`}>{first}</th>{PRODUCTS.map(p=><th key={p} colSpan={3} className={`${head} border-l border-slate-200 text-center`}>{p}</th>)}</tr><tr>{PRODUCTS.flatMap(p=>['总工单量','安装失败工单量','撤单率'].map((v,i)=><th key={`${p}${v}`} className={`${head} ${i===0?'border-l border-slate-200':''}`}>{v}</th>))}</tr></thead>{regionRows((r,f)=><><RowName row={r} footer={f} onCity={onCity}/>{r.products.flatMap(p=>[<td key={`${p.name}t`} className={`${cell} border-l border-slate-100`}>{num(p.total)}</td>,<td key={`${p.name}f`} className={cell}>{num(p.failed)}</td>,<td key={`${p.name}r`} className={cell}>{pct(p.rate)}</td>])}</>)}</table></div>
     </Section>
     <Section title="各地市撤单异常情况" subtitle="点击非零指标查看命中工单及匹配依据；重复撤单按组合、回捞按接入号码，其余按撤单工单计数。下钻按区县独立匹配，跨区县关联可能导致与地市口径不同。">
-      <div className="overflow-x-auto"><table className="w-full border-collapse text-sm"><thead><tr><th className={`${head} sticky left-0 z-20 text-left`}>{first}</th>{labels.map(([k,v])=><th key={k} className={`${head} whitespace-normal min-w-[110px] text-center`}>{v}</th>)}</tr></thead>{regionRows((r,f)=><><RowName row={r} footer={f} onCity={onCity}/>{labels.map(([k])=><td key={k} className={`${cell} text-center`}>{!f&&r.anomalies[k]>0?<button className="font-medium text-blue-700 underline-offset-4 hover:underline" onClick={()=>onHit({metric:k,city:r.city,county:r.county})}>{num(r.anomalies[k])}</button>:num(r.anomalies[k]||0)}</td>)}</>)}</table></div>
+      <div className="overflow-x-auto"><table className="w-full border-collapse text-sm"><thead><tr><th className={`${head} sticky left-0 z-20`}>{first}</th>{labels.map(([k,v])=><th key={k} className={`${head} whitespace-normal min-w-[110px] text-center`}>{v}</th>)}</tr></thead>{regionRows((r,f)=><><RowName row={r} footer={f} onCity={onCity}/>{labels.map(([k])=><td key={k} className={cell}>{!f&&r.anomalies[k]>0?<button className="font-medium text-blue-700 underline-offset-4 hover:underline" onClick={()=>onHit({metric:k,city:r.city,county:r.county})}>{num(r.anomalies[k])}</button>:num(r.anomalies[k]||0)}</td>)}</>)}</table></div>
     </Section>
     <Section title="各地市分原因撤单情况" subtitle="原因占比 = 对应原因撤单数 ÷ 总撤单数；其他包含未归类原因。">
-      <div className="overflow-x-auto"><table className="w-full border-collapse text-sm"><thead><tr><th rowSpan={2} className={`${head} sticky left-0 z-20 text-left`}>{first}</th>{REASONS.map(p=><th key={p} colSpan={2} className={`${head} border-l border-slate-200 text-center`}>{p}</th>)}</tr><tr>{REASONS.flatMap(p=>['撤单数','占比'].map((v,i)=><th key={`${p}${v}`} className={`${head} ${i===0?'border-l border-slate-200':''}`}>{v}</th>))}</tr></thead>{regionRows((r,f)=><><RowName row={r} footer={f} onCity={onCity}/>{r.reasons.flatMap(p=>[<td key={`${p.name}f`} className={`${cell} border-l border-slate-100`}>{num(p.failed)}</td>,<td key={`${p.name}r`} className={cell}>{pct(p.rate)}</td>])}</>)}</table></div>
+      <div className="overflow-x-auto"><table className="w-full border-collapse text-sm"><thead><tr><th rowSpan={2} className={`${head} sticky left-0 z-20`}>{first}</th>{REASONS.map(p=><th key={p} colSpan={2} className={`${head} border-l border-slate-200 text-center`}>{p}</th>)}</tr><tr>{REASONS.flatMap(p=>['撤单数','占比'].map((v,i)=><th key={`${p}${v}`} className={`${head} ${i===0?'border-l border-slate-200':''}`}>{v}</th>))}</tr></thead>{regionRows((r,f)=><><RowName row={r} footer={f} onCity={onCity}/>{r.reasons.flatMap(p=>[<td key={`${p.name}f`} className={`${cell} border-l border-slate-100`}>{num(p.failed)}</td>,<td key={`${p.name}r`} className={cell}>{pct(p.rate)}</td>])}</>)}</table></div>
     </Section>
   </>;
 }
@@ -135,10 +135,10 @@ function RankTable({rows,kind}:{rows:Rank[];kind:'区县'|'营业厅'|'装维账
   const showName=kind!=='区县';
   const columns=['排名','地市','区县',...(showName?[kind]:[]),'工单总量','撤单量','撤单率'];
   return <div className="overflow-x-auto"><table className="w-full border-collapse text-sm">
-    <thead><tr>{columns.map((label,i)=><th key={label} className={`${head} ${i<(showName?4:3)?'text-left':''}`}>{label}</th>)}</tr></thead>
+    <thead><tr>{columns.map(label=><th key={label} className={head}>{label}</th>)}</tr></thead>
     <tbody className="divide-y divide-slate-100">{rows.map((r,i)=><tr key={`${r.city}/${r.county}/${r.name}`}>
-      <td className={`${cell} text-left`}>{i+1}</td><td className={`${cell} text-left`}>{r.city}</td><td className={`${cell} text-left`}>{r.county}</td>
-      {showName&&<td className="max-w-[220px] break-words px-4 py-3 text-left">{r.name||'—'}</td>}
+      <td className={cell}>{i+1}</td><td className={cell}>{r.city}</td><td className={cell}>{r.county}</td>
+      {showName&&<td className="max-w-[220px] break-words px-4 py-3 text-center">{r.name||'—'}</td>}
       <td className={cell}>{num(r.total)}</td><td className={cell}>{num(r.failed)}</td>
       <td className={`${cell} font-medium text-amber-700`}>{pct(r.rate)}</td>
     </tr>)}{!rows.length&&<tr><td colSpan={columns.length} className="px-5 py-8 text-center text-sm text-slate-500">暂无符合条件的数据</td></tr>}</tbody>
@@ -156,13 +156,13 @@ function Rankings({data}:{data:Report}){
 
 function OrderFacts({order}:{order:Order}){
   const facts:Record<string,string|number>={'工单流水号':order.serial,'地市/区县':`${order.city} / ${order.county}`,'安装结果':order.result,'接入号码':order.number,'产品/订单类型':`${order.product} / ${order.order_type}`,'装维人员/账号':`${order.staff} / ${order.account}`,'退回原因':order.reason,'归档时间':order.archived,'创建时间':order.created,'最后一次上门安装结束时间':order.ended,'完成时限':order.deadline,'安装地址':order.address,'接入方式':order.access,'受理营业厅':order.hall,'数据来源':`${order.sheet} · 第${order.source_row}行`};
-  return <dl className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">{Object.entries(facts).map(([k,v])=><div key={k} className="min-w-0 rounded-md bg-slate-50 p-3"><dt className="text-xs font-medium text-slate-500">{k}</dt><dd className="mt-1 break-all text-sm text-slate-800">{v||'—'}</dd></div>)}</dl>;
+  return <dl className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">{Object.entries(facts).map(([k,v])=><div key={k} className="min-w-0 rounded-md bg-slate-50 p-3 text-center"><dt className="text-xs font-medium text-slate-500">{k}</dt><dd className="mt-1 break-all text-sm text-slate-800">{v||'—'}</dd></div>)}</dl>;
 }
 function HitList({data,selection,ctx,onPage}:{data:HitPage;selection:Selection;ctx:Context;onPage:(p:number)=>void}){
   const [expanded,setExpanded]=useState<string|null>(null);
-  const detailCell='px-4 py-3 text-left align-top text-slate-800';
+  const detailCell='px-4 py-3 text-center align-middle text-slate-800';
   return <Section title={ctx.metrics[selection.metric]} subtitle={ctx.definitions[selection.metric]}>
-    <div className="overflow-x-auto"><table className="w-full border-collapse text-sm"><thead><tr>{['工单流水号','区县','接入号码','产品/订单类型','装维人员','归档时间','退回原因','命中依据'].map(x=><th key={x} className={`${head} text-left`}>{x}</th>)}</tr></thead><tbody className="divide-y divide-slate-100">{data.items.map(r=><Fragment key={r.serial}><tr className="hover:bg-slate-50"><td className={`${detailCell} break-all font-medium`}>{r.serial}</td><td className={detailCell}>{r.county}</td><td className={`${detailCell} break-all`}>{r.number||'—'}</td><td className={detailCell}>{r.product} / {r.order_type}</td><td className={detailCell}>{r.staff||r.account||'—'}</td><td className={`${detailCell} whitespace-nowrap`}>{r.archived}</td><td className={detailCell}>{r.reason||'—'}</td><td className={detailCell}><button className="flex items-center gap-1 whitespace-nowrap text-blue-700" aria-expanded={expanded===r.serial} onClick={()=>setExpanded(old=>old===r.serial?null:r.serial)}>{expanded===r.serial?'收起':'展开'} <ChevronDown size={14} className={expanded===r.serial?'rotate-180':''}/></button></td></tr>{expanded===r.serial&&<tr><td colSpan={8} className="space-y-3 bg-slate-50/60 p-4"><h3 className="text-sm font-semibold text-slate-900">原撤单工单 {r.group_count>1?`（该组合 ${r.group_count} 条命中记录）`:''}</h3><OrderFacts order={r}/>{r.related.length>0&&<><h3 className="text-sm font-semibold text-slate-900">对照工单{r.related.length===10?'（最多展示10条）':''}</h3>{r.related.map(s=><OrderFacts key={s.serial} order={s}/>)}</>}</td></tr>}</Fragment>)}{!data.items.length&&<tr><td colSpan={8} className="px-5 py-8 text-center text-slate-500">无命中记录</td></tr>}</tbody></table></div>
+    <div className="overflow-x-auto"><table className="w-full border-collapse text-sm"><thead><tr>{['工单流水号','区县','接入号码','产品/订单类型','装维人员','归档时间','退回原因','命中依据'].map(x=><th key={x} className={head}>{x}</th>)}</tr></thead><tbody className="divide-y divide-slate-100">{data.items.map(r=><Fragment key={r.serial}><tr className="hover:bg-slate-50"><td className={`${detailCell} break-all font-medium`}>{r.serial}</td><td className={detailCell}>{r.county}</td><td className={`${detailCell} break-all`}>{r.number||'—'}</td><td className={detailCell}>{r.product} / {r.order_type}</td><td className={detailCell}>{r.staff||r.account||'—'}</td><td className={`${detailCell} whitespace-nowrap`}>{r.archived}</td><td className={detailCell}>{r.reason||'—'}</td><td className={detailCell}><button className="inline-flex items-center gap-1 whitespace-nowrap text-blue-700" aria-expanded={expanded===r.serial} onClick={()=>setExpanded(old=>old===r.serial?null:r.serial)}>{expanded===r.serial?'收起':'展开'} <ChevronDown size={14} className={expanded===r.serial?'rotate-180':''}/></button></td></tr>{expanded===r.serial&&<tr><td colSpan={8} className="space-y-3 bg-slate-50/60 p-4"><h3 className="text-sm font-semibold text-slate-900">原撤单工单 {r.group_count>1?`（该组合 ${r.group_count} 条命中记录）`:''}</h3><OrderFacts order={r}/>{r.related.length>0&&<><h3 className="text-sm font-semibold text-slate-900">对照工单{r.related.length===10?'（最多展示10条）':''}</h3>{r.related.map(s=><OrderFacts key={s.serial} order={s}/>)}</>}</td></tr>}</Fragment>)}{!data.items.length&&<tr><td colSpan={8} className="px-5 py-8 text-center text-slate-500">无命中记录</td></tr>}</tbody></table></div>
     <div className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-100 p-4 text-sm text-slate-600"><span>共 {num(data.total)} 条 · 第 {data.page} / {Math.max(1,Math.ceil(data.total/data.size))} 页</span><div className="flex gap-2"><Button variant="outline" size="sm" disabled={data.page<=1} onClick={()=>onPage(data.page-1)}>上一页</Button><Button variant="outline" size="sm" disabled={data.page*data.size>=data.total} onClick={()=>onPage(data.page+1)}>下一页</Button></div></div>
   </Section>;
 }
@@ -194,7 +194,7 @@ export default function CancellationAudit(){
       <Notice>当前结果为稽核线索，不直接作为违规定性。匹配仅使用当前上传批次；跨月回捞需要一并提供相邻月份工单，脱敏接入号码可能影响准确性。</Notice>
       {(city||selection)&&<div className="flex flex-wrap items-center gap-3 text-sm text-slate-600"><Button variant="outline" size="sm" onClick={()=>selection?setSelection(null):setCity('')}><ArrowLeft size={15}/>{selection?'返回撤单报表':'返回地市汇总'}</Button>{selectedMonth} / {selection?.city||city}{selection?.county?' / '+selection.county:''}</div>}
       {(report.error||hits.error)&&<Notice error>{report.error||hits.error}</Notice>}
-      {selection?hits.data&&ctx?<HitList data={hits.data} selection={selection} ctx={ctx} onPage={setPage}/>:!hits.error&&<p className={`${panel} p-5 text-sm text-slate-600`}>正在读取命中工单…</p>:report.data?<><RegionTables data={report.data} onCity={v=>{setCity(v);setSelection(null);}} onHit={v=>{setSelection(v);setPage(1);}}/><Rankings data={report.data}/></>:!report.error&&<p className={`${panel} p-5 text-sm text-slate-600`}>正在计算撤单稽核报表…</p>}
+      {selection?hits.data&&ctx?<HitList data={hits.data} selection={selection} ctx={ctx} onPage={setPage}/>:!hits.error&&<p className={`${panel} p-5 text-sm text-slate-600`}>正在读取命中工单…</p>:report.data?<><RegionTables data={report.data} onCity={v=>{setCity(v);setSelection(null);}} onHit={v=>{setSelection(v);setPage(1);}}/><Rankings data={report.data}/></>:!report.error&&<p className={`${panel} p-5 text-sm text-slate-600`}>正在读取撤单稽核报表…</p>}
     </>}
   </div>;
 }

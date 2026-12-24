@@ -93,9 +93,11 @@ def process(platform_path, job):
             metadata["months"] = [dict(r) for r in conn.execute("SELECT month,COUNT(*) count FROM cancellation_orders WHERE run_id=? GROUP BY month ORDER BY month", (run,))]
             metadata["distinct_numbers"] = conn.execute("SELECT COUNT(DISTINCT number) FROM cancellation_orders WHERE run_id=? AND number<>''", (run,)).fetchone()[0]
             metadata["maximum_number_frequency"] = conn.execute("SELECT COALESCE(MAX(n),0) FROM (SELECT COUNT(*) n FROM cancellation_orders WHERE run_id=? AND number<>'' GROUP BY number)", (run,)).fetchone()[0]
+            for month in metadata["months"]:
+                audit.publish_report(conn, run, month["month"])
             with db.connection(path=platform_path) as platform:
                 if not platform.execute("SELECT 1 FROM users WHERE id=? AND role='admin' AND status='active'", (job["created_by"],)).fetchone():
-                    raise HTTPException(403, "解析期间提交账号失去导入权限，批次未发布")
+                    raise HTTPException(403, "处理期间提交账号失去导入权限，批次未发布")
             conn.execute("UPDATE cancellation_runs SET status='succeeded',stage='succeeded',finished_at=?,metadata=?,error=NULL WHERE id=?",
                          (db.now_text(), audit.dump(metadata), run))
     except HTTPException as exc:

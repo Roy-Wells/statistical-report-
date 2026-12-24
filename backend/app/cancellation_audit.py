@@ -12,11 +12,19 @@ from fastapi import HTTPException
 from openpyxl import Workbook
 from openpyxl.cell import WriteOnlyCell
 from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
-from openpyxl.styles import Font, PatternFill
+from openpyxl.styles import Alignment, Font, PatternFill
 
 from . import cancellation_import as parser, data_access, db, work_order_audit
+from .data_scope import RowScope
 
 MAX_UPLOAD_BYTES = int(os.getenv("CANCELLATION_MAX_UPLOAD_BYTES", str(512 * 1024**2)))
+REPORT_VERSION = 1
+MATCH_METRICS = ("recovered", "grab", "transfer", "resource")
+RANK_SPECS = (
+    ("counties", "county", 10, 25, 1, None), ("halls", "hall", 10, 30, 1, None),
+    ("staff", "account", 20, 30, 10, None),
+    *((reason, "account", 10, 0, 10, reason) for reason in ("前台原因", "用户原因", "网络原因", "建设原因")),
+)
 FIELDS = ("serial city county number product order_type business_type result month archived created ended deadline "
           "reason address address_key access hall staff account product_mask reason_category").split()
 METRICS = {
@@ -63,6 +71,29 @@ CREATE INDEX IF NOT EXISTS cancellation_region ON cancellation_orders(run_id,mon
 CREATE INDEX IF NOT EXISTS cancellation_business ON cancellation_orders(run_id,city,number,product,business_type,result,archived);
 CREATE INDEX IF NOT EXISTS cancellation_order ON cancellation_orders(run_id,city,number,product,order_type,result,archived);
 CREATE INDEX IF NOT EXISTS cancellation_address ON cancellation_orders(run_id,city,address_key,product,access,result,ended);
+CREATE TABLE IF NOT EXISTS cancellation_report_months (
+  run_id INTEGER NOT NULL, month TEXT NOT NULL, version INTEGER NOT NULL,
+  PRIMARY KEY(run_id,month)
+);
+CREATE TABLE IF NOT EXISTS cancellation_report_regions (
+  run_id INTEGER NOT NULL, month TEXT NOT NULL, city TEXT NOT NULL, county TEXT NOT NULL,
+  total INTEGER NOT NULL, report TEXT NOT NULL, PRIMARY KEY(run_id,month,city,county)
+);
+CREATE TABLE IF NOT EXISTS cancellation_report_ranks (
+  run_id INTEGER NOT NULL, month TEXT NOT NULL, kind TEXT NOT NULL, city TEXT NOT NULL, county TEXT NOT NULL,
+  name TEXT NOT NULL, total INTEGER NOT NULL, failed INTEGER NOT NULL,
+  PRIMARY KEY(run_id,month,kind,city,county,name)
+);
+CREATE TABLE IF NOT EXISTS cancellation_report_repeats (
+  run_id INTEGER NOT NULL, month TEXT NOT NULL, city TEXT NOT NULL, county TEXT NOT NULL,
+  number TEXT NOT NULL, product TEXT NOT NULL, order_type TEXT NOT NULL, n INTEGER NOT NULL,
+  PRIMARY KEY(run_id,month,city,county,number,product,order_type)
+);
+CREATE TABLE IF NOT EXISTS cancellation_report_matches (
+  run_id INTEGER NOT NULL, month TEXT NOT NULL, city TEXT NOT NULL, county TEXT NOT NULL,
+  metric TEXT NOT NULL, subject TEXT NOT NULL, evidence_county TEXT NOT NULL,
+  PRIMARY KEY(run_id,month,city,county,metric,subject,evidence_county)
+);
 """
 
 
@@ -71,8 +102,19 @@ def db_path(platform_path=None):
 
 
 def initialize(platform_path=None):
-    with db.connection(path=db_path(platform_path)) as conn:
+    with db.connection(path=db_path(platform_path), timeout=120) as conn:
         conn.executescript(SCHEMA)
+        pending = conn.execute("""SELECT DISTINCT o.run_id,o.month FROM cancellation_orders o
+            JOIN cancellation_runs r ON r.id=o.run_id AND r.status='succeeded'
+            LEFT JOIN cancellation_report_months p ON p.run_id=o.run_id AND p.month=o.month
+            WHERE COALESCE(p.version,0)<>? ORDER BY o.run_id,o.month""", (REPORT_VERSION,)).fetchall()
+        for run, month in pending:
+            conn.execute("BEGIN IMMEDIATE")
+            published = conn.execute("SELECT version FROM cancellation_report_months WHERE run_id=? AND month=?",
+                                     (run, month)).fetchone()
+            if not published or published[0] != REPORT_VERSION:
+                publish_report(conn, run, month)
+            conn.commit()
 
 
 def dump(value):
@@ -116,7 +158,7 @@ def _ready(conn, scope, run, month):
     if not conn.execute("SELECT 1 FROM cancellation_runs WHERE id=? AND status='succeeded'", (run,)).fetchone():
         raise HTTPException(404, "该批次不存在或尚未完成分析")
     where, args = _filter(scope, run, month=month)
-    if not conn.execute(f"SELECT 1 FROM cancellation_orders WHERE {where} LIMIT 1", args).fetchone():
+    if not conn.execute(f"SELECT 1 FROM cancellation_report_regions WHERE {where} AND county<>'' LIMIT 1", args).fetchone():
         raise HTTPException(404, "该批次及月份没有授权范围内的数据")
 
 
@@ -126,9 +168,9 @@ def context(user):
         # No filename, import totals or unfiltered metadata for a restricted user.
         clauses, args = scope.conditions({"地市": "city", "区县": "county"}, alias="o.")
         where = " AND ".join(["r.status='succeeded'", *clauses])
-        rows = conn.execute(f"""SELECT r.id,r.filename,r.finished_at,o.month,COUNT(*) count
-            FROM cancellation_runs r JOIN cancellation_orders o ON o.run_id=r.id
-            WHERE {where} GROUP BY r.id,o.month ORDER BY r.id DESC,o.month DESC""", args)
+        rows = conn.execute(f"""SELECT r.id,r.filename,r.finished_at,o.month,SUM(o.total) count
+            FROM cancellation_runs r JOIN cancellation_report_regions o ON o.run_id=r.id
+            WHERE {where} AND o.county<>'' GROUP BY r.id,o.month ORDER BY r.id DESC,o.month DESC""", args)
         runs = {}
         for r in rows:
             entry = runs.setdefault(r["id"], {"id": r["id"],
@@ -227,9 +269,8 @@ def _predicate(metric, by_county):
     return f"EXISTS (SELECT 1 FROM eligible s WHERE s.result=1 AND {_pair_conditions(metric, by_county)})"
 
 
-def _region_reports(conn, scope, run, month, city="", county=""):
-    by_county = bool(city)
-    cte, args = _cte(scope, run, month, city, county)
+def _calculate_regions(conn, scope, run, month, *, by_county=False):
+    cte, args = _cte(scope, run, month)
     region = "city,county" if by_county else "city,'' AS county"
     group = "city,county" if by_county else "city"
     exprs = []
@@ -250,37 +291,106 @@ def _region_reports(conn, scope, run, month, city="", county=""):
     for raw in conn.execute(cte + f"SELECT {group},SUM(n=2) repeat2,SUM(n>=3) repeat3 FROM (SELECT {group},number,product,order_type,COUNT(*) n FROM failed WHERE number<>'' GROUP BY {group},number,product,order_type HAVING n>=2) GROUP BY {group}", args):
         row = rows[(raw["city"], raw["county"] if by_county else "")]
         row["anomalies"].update(repeat2=raw["repeat2"], repeat3=raw["repeat3"])
-    for metric in ("recovered", "near_deadline", "grab", "transfer", "resource"):
+    for metric in ("near_deadline", *MATCH_METRICS):
         count = "COUNT(DISTINCT f.number)" if metric == "recovered" else "COUNT(*)"
         for raw in conn.execute(cte + f"SELECT {group},{count} n FROM failed f WHERE {_predicate(metric, by_county)} GROUP BY {group}", args):
             row = rows[(raw["city"], raw["county"] if by_county else "")]
             row["anomalies"][metric] = raw["n"]
-    result = [_finish(r) for r in sorted(rows.values(), key=lambda r: (r["city"], r["county"]))]
-    high = sorted((r for r in result if r["rate"] is not None), key=lambda r: (-r["rate"], -r["failed"], r["city"], r["county"]))[:3]
-    for row in high:
+    return [_finish(r) for r in rows.values()]
+
+
+def _save_rankings(conn, run, month, cte, args):
+    for kind, field, _, min_rate, min_orders, reason in RANK_SPECS:
+        group = f"city,county,{field}" if field != "county" else "city,county"
+        flag = "result=0" if reason is None else "result=0 AND reason=?"
+        params = [] if reason is None else [reason]
+        conn.execute(cte + f"""INSERT INTO cancellation_report_ranks
+            SELECT ?,?,?,city,county,{field},COUNT(*) total,SUM(CASE WHEN {flag} THEN 1 ELSE 0 END) failed
+            FROM current_rows WHERE {field}<>'' GROUP BY {group}
+            HAVING total>=? AND failed>0 AND failed*100>=total*?""",
+            (*args, run, month, kind, *params, min_orders, min_rate))
+
+
+def publish_report(conn, run, month):
+    for table in ("regions", "ranks", "repeats", "matches"):
+        conn.execute(f"DELETE FROM cancellation_report_{table} WHERE run_id=? AND month=?", (run, month))
+    scope = RowScope("admin")
+    for by_county in (False, True):
+        rows = _calculate_regions(conn, scope, run, month, by_county=by_county)
+        conn.executemany("INSERT INTO cancellation_report_regions VALUES(?,?,?,?,?,?)",
+                         ((run, month, r["city"], r["county"], r["total"], dump(r)) for r in rows))
+    cte, args = _cte(scope, run, month)
+    _save_rankings(conn, run, month, cte, args)
+    # County grants can cover any subset. Save the geography of the matching
+    # evidence and the repeat groups, so reads can apply the current grant.
+    conn.execute(cte + """INSERT INTO cancellation_report_repeats
+        SELECT ?,?,city,county,number,product,order_type,n FROM (
+          SELECT *,SUM(n) OVER (PARTITION BY city,number,product,order_type) city_n FROM (
+            SELECT city,county,number,product,order_type,COUNT(*) n FROM failed
+            WHERE number<>'' GROUP BY city,county,number,product,order_type
+          )
+        ) WHERE city_n>=2""", (*args, run, month))
+    for metric in MATCH_METRICS:
+        subject = "f.number" if metric == "recovered" else "CAST(f.id AS TEXT)"
+        conn.execute(cte + f"""INSERT INTO cancellation_report_matches
+            SELECT DISTINCT ?,?,f.city,f.county,?,{subject},s.county
+            FROM failed f JOIN eligible s ON s.result=1 AND {_pair_conditions(metric, False)}""",
+            (*args, run, month, metric))
+    conn.execute("INSERT OR REPLACE INTO cancellation_report_months VALUES(?,?,?)", (run, month, REPORT_VERSION))
+
+
+def _scoped_counts(conn, run, month, scope, city, county, rows):
+    where, args = _filter(scope, run, city, county, month)
+    group = "city,county" if city else "city"
+    # Repeats and account recovery must be deduplicated at the displayed level.
+    if not city:
+        for repeat in conn.execute(f"""SELECT city,SUM(n=2) repeat2,SUM(n>=3) repeat3 FROM (
+            SELECT city,SUM(n) n FROM cancellation_report_repeats WHERE {where}
+            GROUP BY city,number,product,order_type HAVING SUM(n)>=2
+          ) GROUP BY city""", args):
+            rows[repeat["city"], ""]["anomalies"].update(repeat2=repeat["repeat2"], repeat3=repeat["repeat3"])
+    criteria, evidence_args = scope.conditions({"地市":"city", "区县":"evidence_county"})
+    evidence_filter = " AND " + " AND ".join(criteria)
+    level_filter = " AND (metric IN ('grab','transfer') OR evidence_county=county)" if city else ""
+    for row in rows.values():
+        row["anomalies"].update(dict.fromkeys(MATCH_METRICS, 0))
+    for result in conn.execute(f"""SELECT {group},metric,COUNT(DISTINCT subject) n
+          FROM cancellation_report_matches WHERE {where}{evidence_filter}{level_filter}
+          GROUP BY {group},metric""", (*args, *evidence_args)):
+        rows[result["city"], result["county"] if city else ""]["anomalies"][result["metric"]] = result["n"]
+
+
+def _region_reports(conn, scope, run, month, city="", county=""):
+    where, args = _filter(scope, run, city, county, month)
+    level_filter = "county<>''" if city or scope.county_field else "county=''"
+    rows = {}
+    for item in conn.execute(f"SELECT report FROM cancellation_report_regions WHERE {where} AND {level_filter} ORDER BY city,county", args):
+        row = json.loads(item["report"])
+        key = (row["city"], row["county"] if city else "")
+        if not city and scope.county_field:
+            rows.setdefault(key, []).append(row)
+        else:
+            rows[key] = row
+    if scope.county_field:
+        if not city:
+            rows = {key: _sum(items, key[0]) for key, items in rows.items()}
+            for row in rows.values():
+                row["anomalies"].update(repeat2=0, repeat3=0)
+        _scoped_counts(conn, run, month, scope, city, county, rows)
+    result = list(rows.values())
+    for row in sorted(result, key=lambda r: (-r["rate"], -r["failed"], r["city"], r["county"]))[:3]:
         row["highlight"] = True
     label = (city + (county or "汇总")) if city else ("全省汇总" if scope.mode == "admin" else "授权范围汇总")
     return result, _sum(result, label)
 
 
 def _rankings(conn, scope, run, month):
-    # TOP rankings stay provincial (or within the reader's authorized scope),
-    # even when the four geographic tables are drilled down to a county.
-    cte, args = _cte(scope, run, month)
-    def ranked(field, limit, *, min_rate=30, min_orders=1, reason=None):
-        group = f"city,county,{field}" if field != "county" else "city,county"
-        flag = "result=0" if reason is None else "result=0 AND reason=?"
-        params = [*args] if reason is None else [*args, reason]
-        sql = (cte + f"SELECT city,county,{field} AS name,COUNT(*) total,SUM(CASE WHEN {flag} THEN 1 ELSE 0 END) failed "
-               f"FROM current_rows WHERE {field}<>'' GROUP BY {group} "
-               "HAVING total>=? AND failed>0 AND failed*100>=total*? "
-               "ORDER BY failed*1.0/total DESC,failed DESC,city,county,name LIMIT ?")
-        return [dict(r) | {"rate": _rate(r["failed"], r["total"])}
-                for r in conn.execute(sql, [*params, min_orders, min_rate, limit])]
-    return {"counties": ranked("county", 10, min_rate=25), "halls": ranked("hall", 10),
-            "staff": ranked("account", 20, min_orders=10),
-            "staff_causes": {reason: ranked("account", 10, min_rate=0, min_orders=10, reason=reason)
-                             for reason in ("前台原因", "用户原因", "网络原因", "建设原因")}}
+    where, args = _filter(scope, run, month=month)
+    boards = {kind: [dict(r) | {"rate": _rate(r["failed"], r["total"])} for r in conn.execute(
+        f"""SELECT city,county,name,total,failed FROM cancellation_report_ranks WHERE {where} AND kind=?
+            ORDER BY failed*1.0/total DESC,failed DESC,city,county,name LIMIT ?""", (*args, kind, limit))]
+        for kind, _, limit, _, _, _ in RANK_SPECS}
+    return {**{k:boards.pop(k) for k in ("counties", "halls", "staff")}, "staff_causes": boards}
 
 
 def summary(user, run, month, city="", county=""):
@@ -364,6 +474,7 @@ def _excel_cell(sheet, value, *, percent=False, header=False, highlight=False):
     if isinstance(value, str):
         value = ILLEGAL_CHARACTERS_RE.sub("", value)[:32767]
     c = WriteOnlyCell(sheet, value=value)
+    c.alignment = Alignment(horizontal="center", vertical="center")
     if isinstance(value, str):
         c.data_type = "s"  # user-supplied strings must never become Excel formulas
     if header:
