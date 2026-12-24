@@ -35,7 +35,7 @@ def _job_dir(path):
 def _public(row):
     return {"id":row["id"],"filename":row["filename"],"status":row["status"],"stage":row["stage"],
             "created_at":row["created_at"],"finished_at":row["finished_at"],"error":row["error"],
-            "result":json.loads(row["result"]) if row["result"] else None}
+            "result":work_orders.present_import_metadata(json.loads(row["result"])) if row["result"] else None}
 
 
 def list_jobs():

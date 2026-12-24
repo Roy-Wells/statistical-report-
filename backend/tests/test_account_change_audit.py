@@ -13,7 +13,7 @@ from fastapi.testclient import TestClient
 from openpyxl import Workbook, load_workbook
 
 from app import db
-from app.account_change_audit import PHYSICAL, midnight
+from app.account_change_audit import PHYSICAL, _order_kind, midnight
 from app.main import app
 from app.work_order_import import HEADERS
 
@@ -174,6 +174,30 @@ class AccountChangeAuditTests(unittest.TestCase):
         self.assertNotEqual(refreshed,result)
         self.assertEqual(self.get(f"/results/{refreshed}/summary")["total"]["offline"],2)
         self.assertEqual(self.get(prefix+"/summary")["total"]["offline"],1)
+
+    def test_move_order_product_types(self):
+        for product, business, expected in (
+            ("有线宽带", "宽带移机", "move"),
+            ("有线宽带", "宽带新装", ""),
+            ("移机", "", "move"),
+            ("IPTV业务", "新装", "move"),
+            ("iptv 业务", "", "move"),
+            ("IPTV", "移机", ""),
+        ):
+            with self.subTest(product=product, business=business):
+                self.assertEqual(_order_kind({"product": product, "business_type": business}), expected)
+
+        params = self.fixture()
+        original = self.run_job(params)
+        self.assertEqual(self.get(f"/results/{original}/summary")["total"]["offline"], 1)
+        self.wo([order("A-IPTV", A, product="IPTV业务", order_type="新装", business_type="新装")],
+                filename="IPTV原始工单.xlsx")
+        refreshed = self.run_job(params)
+        self.assertNotEqual(refreshed, original)
+        summary = self.get(f"/results/{refreshed}/summary")
+        self.assertEqual(summary["result"]["rule"], "1.1")
+        self.assertEqual(summary["total"]["offline"], 0)
+        self.assertEqual(self.get(f"/results/{refreshed}/hits", metric="offline")["total"], 0)
 
     def test_explicit_scope_masking_and_export(self):
         result = self.run_job(self.fixture())

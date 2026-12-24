@@ -16,7 +16,7 @@ from fastapi.testclient import TestClient
 from starlette.responses import FileResponse
 from openpyxl import Workbook, load_workbook
 
-from app import data_access, db, work_order_audit
+from app import data_access, db, work_order_audit, work_order_rules
 from app.main import app
 from app.work_order_import import HEADERS
 from app.work_order_rules import UNKNOWN_SCHOOL, evaluate, is_school_address, school_address_fields, school_name
@@ -68,10 +68,8 @@ class WorkOrderRules(unittest.TestCase):
         d=order("JX-4",result="安装失败",dispatch=5)
         z=order("JX-5",clock="2026-11-20 06:00:00",ended="2026-11-20 06:00:00")
         result=evaluate(records([a,b,c,d,z]),MONTH)
-        self.assertEqual(set(result.hits["R01"]),{"JX-1"})
-        self.assertEqual(set(result.hits["R04"]),{"JX-1","JX-3"})
-        self.assertEqual(set(result.hits["R09"]),{"JX-1","JX-5"})
-        self.assertEqual(set(result.hits["R11"]),{"JX-3","JX-4"})
+        self.assertEqual(set(result.hits["R03"]),{"JX-1"})
+        self.assertEqual(set(result.hits["R06"]),{"JX-1","JX-5"})
         self.assertTrue(any(q[0]=="JX-2" and "早于" in q[3] for q in result.quality))
 
     def test_60_minutes_720_hours_and_overlap(self):
@@ -92,47 +90,46 @@ class WorkOrderRules(unittest.TestCase):
             order("JX-8",archived="2026-11-27 12:00:00",number="00004"),
         ]
         result=evaluate(records(rows),MONTH)
-        self.assertEqual(set(result.hits["R03"]),{"JX-2","JX-3"})
-        self.assertIn("JX-1",result.hits["R03"]["JX-2"].evidence.members)
-        self.assertEqual(set(result.hits["R10"]),{"JX-2","JX-3"})
-        self.assertEqual(set(result.hits["R08"]),{"JX-5","JX-6","JX-7","JX-8"})
-        self.assertIn("JX-1",result.hits["R08"]["JX-5"].evidence.members)
-        self.assertEqual(set(result.hits["R06"]),{"JX-5","JX-6","JX-7","JX-8"})
+        self.assertEqual(set(result.hits["R02"]),{"JX-2","JX-3"})
+        self.assertIn("JX-1",result.hits["R02"]["JX-2"].evidence.members)
+        self.assertEqual(set(result.hits["R07"]),{"JX-2","JX-3"})
+        self.assertEqual(set(result.hits["R05"]),{"JX-5","JX-6","JX-7","JX-8"})
+        self.assertIn("JX-1",result.hits["R05"]["JX-5"].evidence.members)
 
-    def test_coordinates_majority_exact_tie_and_buildings(self):
+    def test_coordinates_majority_exact_threshold_and_tie(self):
         rows=[order(f"JX-{i}",archived=f"2026-11-20 12:0{i}:00",
                     lat="28.12" if i==0 else "28.1",lon="115.1") for i in range(5)]
         rows[1]["address"]=rows[1]["standard"]="幸福小区2栋101室"
         rows[2]["address"]=rows[2]["standard"]="幸福小区1栋102室"
         rows[-1]["lon"]="115.1000000001"
         result=evaluate(records(rows),MONTH)
-        self.assertEqual(set(result.hits["R02"]),{"JX-0"})
-        self.assertEqual(set(result.hits["R07"]),{"JX-1","JX-2","JX-3"})
+        self.assertEqual(set(result.hits["R01"]),{"JX-0"})
         with patch("app.work_order_rules.distance",return_value=1000):
             result=evaluate(records(rows[:2]),MONTH)
-            self.assertEqual(set(result.hits["R02"]),{"JX-0","JX-1"})
+            self.assertEqual(set(result.hits["R01"]),{"JX-0","JX-1"})
         tied=[order(f"JX-{i}",lat="28.10" if i<3 else "28.12") for i in range(6)]
-        self.assertEqual(len(evaluate(records(tied),MONTH).hits["R02"]),6)
+        self.assertEqual(len(evaluate(records(tied),MONTH).hits["R01"]),6)
         chain=[order(f"JX-{i}",lat=str(28.1+i*0.007)) for i in range(3)]
-        self.assertEqual(set(evaluate(records(chain),MONTH).hits["R02"]),{"JX-0","JX-2"})
+        self.assertEqual(set(evaluate(records(chain),MONTH).hits["R01"]),{"JX-0","JX-2"})
         tied[-1]["order_type"]="宽带远程销户"
-        self.assertEqual(set(evaluate(records(tied),MONTH).hits["R02"]),{"JX-3","JX-4"})
+        self.assertEqual(set(evaluate(records(tied),MONTH).hits["R01"]),{"JX-3","JX-4"})
 
     def test_r05_counts_distinct_orders_with_the_same_number_and_types(self):
-        rows=[order(f"JX-{i}",number="001",product="自定义产品",order_type="新装") for i in range(5)]
+        rows=[order(f"JX-{i}",number="001",product="自定义产品",order_type="有线宽带",
+                    business_type="家庭新装") for i in range(5)]
         for row in rows:
             row.pop("modem")
             row.pop("terminal_category")
             row.pop("terminal_id")
-        self.assertFalse(evaluate(records([*rows[:4],rows[0]]),MONTH).hits["R05"])
+        self.assertFalse(evaluate(records([*rows[:4],rows[0]]),MONTH).hits["R04"])
         for change in ({"order_type":"移机"},{"product":"另一产品"},{"number":"002"},{"city":"九江"},
                        {"result":"安装失败"},{"number":""},{"product":"#单元格错误"}):
             with self.subTest(change=change):
-                self.assertFalse(evaluate(records([*rows[:4],dict(rows[-1],**change)]),MONTH).hits["R05"])
+                self.assertFalse(evaluate(records([*rows[:4],dict(rows[-1],**change)]),MONTH).hits["R04"])
         result=evaluate(records(rows),MONTH)
-        self.assertEqual(len(result.hits["R05"]),5)
-        self.assertEqual(result.hits["R05"]["JX-4"].evidence.values["不同工单数"],5)
-        self.assertEqual(result.coverage["东湖区"]["R05_可参与"],5)
+        self.assertEqual(len(result.hits["R04"]),5)
+        self.assertEqual(result.hits["R04"]["JX-4"].evidence.values["不同工单数"],5)
+        self.assertEqual(result.coverage["东湖区"]["R04_可参与"],5)
 
     def test_r05_excludes_replacements_and_counts_only_hits_in_the_target_month(self):
         # Five matching orders of any of these types must still be excluded.
@@ -140,24 +137,24 @@ class WorkOrderRules(unittest.TestCase):
                       {"product":"光猫换机","business_type":"新装"}):
             with self.subTest(types=types):
                 rows=[order(f"JX-{i}",number="001",**types) for i in range(5)]
-                self.assertFalse(evaluate(records(rows),MONTH).hits["R05"])
+                self.assertFalse(evaluate(records(rows),MONTH).hits["R04"])
         rows=[order("JX-0",archived="2026-10-20 12:00:00",number="001")]
         rows.extend(order(f"JX-{i}",archived="2026-11-19 12:00:00",number="001") for i in range(1,5))
-        self.assertEqual(set(evaluate(records(rows),MONTH).hits["R05"]),{"JX-1","JX-2","JX-3","JX-4"})
+        self.assertEqual(set(evaluate(records(rows),MONTH).hits["R04"]),{"JX-1","JX-2","JX-3","JX-4"})
         rows[-1]["archived"]="2026-11-19 12:00:01"
-        self.assertFalse(evaluate(records(rows),MONTH).hits["R05"])
+        self.assertFalse(evaluate(records(rows),MONTH).hits["R04"])
 
-    def test_broadband_prefix_and_address_fallback(self):
-        rows=[
-            order("JX-2",number="001",standard="幸福小区1栋"),
-            order("JX-3",number="981",standard="幸福小区1栋"),
-            order("JX-4",number="991",standard="幸福小区1栋"),
-            order("JX-5",number="155",order_type="宽带远程销户"),
-            order("JX-6",number="301",address="好人村三组1号箱散户",standard=""),
+    def test_retired_indicators_do_not_create_anomalies(self):
+        rows = [
+            order("LONG", created="2026-11-01 08:00:00", dispatch=5, number="001"),
+            order("SHARED-ADDRESS", number="002"),
+            order("SAME-COORDS", number="003", address="幸福小区2栋201室", standard="幸福小区2栋201室"),
+            order("FAILED", result="安装失败", dispatch=6),
         ]
-        self.assertFalse(evaluate(records(rows),MONTH).hits["R06"])
-        rows.append(order("JX-7",number="002"))
-        self.assertEqual(set(evaluate(records(rows),MONTH).hits["R06"]),{"JX-2","JX-7"})
+        result = evaluate(records(rows), MONTH)
+        self.assertEqual(list(result.hits), [f"R{i:02}" for i in range(1, 8)])
+        self.assertTrue(all(not hits for hits in result.hits.values()))
+        self.assertEqual(result.coverage["东湖区"]["工单"], 4)
 
     def test_broadband_install_and_replacement_filters(self):
         opts = {"order_type":"有线宽带","business_type":"家庭新装","ended":"2026-11-20 09:10:00","dispatch":5}
@@ -170,16 +167,16 @@ class WorkOrderRules(unittest.TestCase):
             order("JX-10", **(opts | {"order_type":"网关换机"})),
             order("JX-11", **(opts | {"business_type":""})),
         ]
-        self.assertFalse(evaluate(records(eligible[:4]+cases),MONTH).hits["R08"])
+        self.assertFalse(evaluate(records(eligible[:4]+cases),MONTH).hits["R05"])
         result = evaluate(records(eligible+cases),MONTH)
         self.assertEqual(result.coverage["东湖区"]["工单"],9)
         self.assertEqual(result.coverage["东湖区"]["剔除换机"],2)
-        for rule in ("R08", "R09"):
+        self.assertEqual(result.coverage["东湖区"]["参与稽核"],5)
+        for rule in ("R05", "R06"):
             self.assertEqual(set(result.hits[rule]),{row["serial"] for row in eligible})
-        self.assertFalse({"JX-9","JX-10"} & result.hits["R11"].keys())
-        self.assertFalse({"JX-9","JX-10"} & set(result.hits["R08"]["JX-1"].evidence.members))
+        self.assertFalse({"JX-9","JX-10"} & set(result.hits["R05"]["JX-1"].evidence.members))
         legacy = order("JX-12", order_type="宽带千里眼新装", ended=opts["ended"])
-        self.assertFalse(evaluate(records([legacy]),MONTH).hits["R09"])
+        self.assertFalse(evaluate(records([legacy]),MONTH).hits["R06"])
 
     def test_overlap_requires_distinct_access_accounts_and_addresses(self):
         common = {"account":"装维1","clock":"2026-11-20 09:00:00","ended":"2026-11-20 10:00:00"}
@@ -191,33 +188,57 @@ class WorkOrderRules(unittest.TestCase):
         touching = order("JX-5", access_account="00789", **(common | location | {
             "clock":"2026-11-20 10:00:00", "ended":"2026-11-20 10:30:00"}))
         for other in (same_access,same_address,touching):
-            self.assertFalse(evaluate(records([first,other]),MONTH).hits["R10"])
+            self.assertFalse(evaluate(records([first,other]),MONTH).hits["R07"])
         result = evaluate(records([first,both_distinct]),MONTH)
-        self.assertEqual(set(result.hits["R10"]),{"JX-1","JX-4"})
-        self.assertEqual([case["接入账号"] for case in result.hits["R10"]["JX-1"].evidence.values["双方工单"]],
+        self.assertEqual(set(result.hits["R07"]),{"JX-1","JX-4"})
+        self.assertEqual([case["接入账号"] for case in result.hits["R07"]["JX-1"].evidence.values["双方工单"]],
                          ["00123","00456"])
 
-    def test_school_sites_exempt_only_the_designated_rules_and_windows(self):
+    def test_school_and_dormitory_addresses_are_exempt_from_all_rules(self):
         school="职业技术学院南校区1栋101室"
-        homes=["大学路幸福小区1栋101室","学院路阳光小区1栋202室"]
+        homes=["幸福小区1栋101室","阳光小区1栋202室"]
         common={"account":"装维1","clock":"2026-11-20 00:01:00","ended":"2026-11-20 00:08:00"}
         schools=[order(f"JX-{i}",address=school,standard=school,**common) for i in range(1,6)]
         schools[0]["standard"]="幸福小区1栋101室"
         schools[1]["address"]="幸福小区1栋101室"
         schools[2]["dispatch"]=5
+        schools[3]["address"]="单位宿舍楼2栋602室"
+        schools[3]["standard"]="阳光小区2栋602室"
         ordinary=[order(f"JX-{i}",address=address,standard=address,**common) for i,address in enumerate(homes,10)]
         result=evaluate(records(schools+ordinary),MONTH)
         self.assertEqual(result.coverage["东湖区"]["工单"],7)
-        for rule in ("R03","R06","R08"):
+        self.assertEqual(result.coverage["东湖区"]["参与稽核"],2)
+        self.assertEqual(result.coverage["东湖区"]["剔除学校宿舍"],5)
+        self.assertTrue(all(set(hits) <= {"JX-10","JX-11"} for hits in result.hits.values()))
+        for rule in ("R02","R05"):
             self.assertFalse(result.hits[rule],rule)
-        for rule in ("R09","R10"):
+        for rule in ("R06","R07"):
             self.assertEqual(set(result.hits[rule]),{"JX-10","JX-11"})
-        self.assertEqual(len(result.hits["R04"]),7)
-        self.assertEqual(set(result.hits["R11"]),{"JX-3"})
+        self.assertEqual(len(result.hits["R03"]),2)
         for address in ("某技校学生宿舍1栋501室","某幼儿园教学楼","某学校东门","某大学校园宿舍"):
             self.assertTrue(is_school_address(address),address)
-        for address in (*homes,"某学校(东门)对面1栋","某中学校园旁幸福小区","某大学附属医院住院楼"):
+        for address in ("大学路幸福小区1栋101室","某学校(东门)对面1栋","学生公寓3栋"):
+            self.assertTrue(is_school_address(address),address)
+        for address in homes:
             self.assertFalse(is_school_address(address),address)
+
+    def test_common_filter_applies_before_cross_month_windows(self):
+        settings = {"account":"装维1","clock":"2026-10-31 23:50:00","dispatch":5}
+        current = [order("JX-1",number="001",**settings), order("JX-2",number="002",**settings)]
+        control = order("HISTORY",archived="2026-10-31 23:51:00",number="003",**settings)
+        self.assertEqual(set(evaluate(records([*current, control]), MONTH).hits["R02"]), {"JX-1","JX-2"})
+        for change in ({"number":"9003"}, {"number":"９003"}, {"standard":"职工宿舍2栋"},
+                       {"order_type":"IPTV"}, {"order_type":"有线宽带","business_type":"千里眼新装"},
+                       {"order_type":"有线宽带","business_type":"家庭宽带+泛终端新装+安装"},
+                       {"order_type":"家庭宽带+泛终端新装+安装"}):
+            with self.subTest(change=change):
+                history = dict(control, **change)
+                self.assertFalse(evaluate(records([*current, history]), MONTH).hits["R02"])
+                excluded = dict(history, archived="2026-11-20 12:00:00")
+                outcome = evaluate(records([*current, excluded]), MONTH)
+                self.assertTrue(all("HISTORY" not in hits for hits in outcome.hits.values()))
+                self.assertTrue(all("HISTORY" not in hit.evidence.members
+                                    for hits in outcome.hits.values() for hit in hits.values()))
 
     def test_extract_school_name_with_location_and_campus_variations(self):
         addresses=["前进东路启明职业技术学院(南校区)3栋501室","明德街道学府大道02启明职业技术学院北校区学生宿舍"]
@@ -238,12 +259,11 @@ class WorkOrderRules(unittest.TestCase):
         ]
         result=evaluate(records(rows),MONTH)
         self.assertEqual(result.coverage["东湖区"]["工单"],2)
-        self.assertEqual(result.coverage["东湖区"]["R02_缺失"],1)
+        self.assertEqual(result.coverage["东湖区"]["R01_缺失"],1)
         self.assertEqual({q[0] for q in result.quality},{"JX-1"})
-        for rule in ("R03","R04","R06"):
+        for rule in ("R02","R03"):
             self.assertEqual(set(result.hits[rule]),{"JX-1","JX-2"})
-        for rule in ("R09","R11"):
-            self.assertEqual(set(result.hits[rule]),{"JX-1"})
+        self.assertEqual(set(result.hits["R06"]),{"JX-1"})
 
 
 class WorkOrderAPI(unittest.TestCase):
@@ -405,12 +425,12 @@ class WorkOrderAPI(unittest.TestCase):
                       account="合成装维员", dispatch=5)
         foreign = order("FOREIGN-SYNTHETIC", county="西湖区", access_account="00765432109",
                         address="虚构外区地址9栋501室", standard="虚构外区地址9栋501室",
-                        number="999881111", lat="28.19", lon="115.18", modem="PRIVATE-FOREIGN-ONT",
+                        number="899881111", lat="28.19", lon="115.18", modem="PRIVATE-FOREIGN-ONT",
                         account="合成装维员")
         fixture = upload_file([("合成工单", [*FIELDS, "access_account"], [local, foreign])])
         self.upload("仅虚构工单.xlsx", fixture)
         base = "/api/work-order-audit/"
-        params = {"month":MONTH,"city":"南昌市","rule":"R10"}
+        params = {"month":MONTH,"city":"南昌市","rule":"R07"}
         admin = self.get("hits", **params)
         self.assertEqual(admin["total"], 2)
         response = self.client.get(base + "hits", headers=viewer, params=params)
@@ -447,8 +467,8 @@ class WorkOrderAPI(unittest.TestCase):
 
     def test_bound_city_access_is_independent_and_inactive_bindings_are_rejected(self):
         self.upload("双地市.xlsx", upload_file([("虚构", FIELDS, [
-            order("NC-SYNTHETIC", dispatch=5),
-            order("JJ-SYNTHETIC", city="九江", county="浔阳区", dispatch=5),
+            order("NC-SYNTHETIC", clock="2026-11-20 05:00:00"),
+            order("JJ-SYNTHETIC", city="九江", county="浔阳区", clock="2026-11-20 05:00:00"),
         ])]))
         api = "/api/work-order-audit/"
         with db.connection() as conn:
@@ -459,7 +479,7 @@ class WorkOrderAPI(unittest.TestCase):
         })
         self.assertEqual(account.status_code, 200, account.text)
         headers = self.auth("bound-city-test")
-        data = self.client.get(api + "hits", headers=headers, params={"month":MONTH,"city":"南昌市","rule":"R11"})
+        data = self.client.get(api + "hits", headers=headers, params={"month":MONTH,"city":"南昌市","rule":"R03"})
         self.assertEqual(data.status_code, 200, data.text)
         self.assertEqual([row["serial"] for row in data.json()["rows"]], ["NC-SYNTHETIC"])
         self.assertEqual(self.client.get(api + "summary",headers=headers,
@@ -496,11 +516,11 @@ class WorkOrderAPI(unittest.TestCase):
 
     def test_read_budget_deduplicates_and_blocks_new_objects_only_in_enforce_mode(self):
         self.upload("双工单.xlsx", upload_file([("虚构工单", FIELDS, [
-            order("SYNTHETIC-A", dispatch=5), order("SYNTHETIC-B", dispatch=5),
+            order("SYNTHETIC-A", clock="2026-11-20 05:00:00"), order("SYNTHETIC-B", clock="2026-11-20 05:00:00"),
         ])]))
         viewer, _ = self.scoped_viewer()
         url = "/api/work-order-audit/hits"
-        params = {"month":MONTH,"city":"南昌市","rule":"R11","size":1}
+        params = {"month":MONTH,"city":"南昌市","rule":"R03","size":1}
         with patch.dict(os.environ, {"DATA_ACCESS_BUDGET_MODE":"enforce","DATA_ACCESS_DAILY_OBJECTS":"1"}):
             first = self.client.get(url, headers=viewer, params=params)
             repeat = self.client.get(url, headers=viewer, params=params)
@@ -520,7 +540,7 @@ class WorkOrderAPI(unittest.TestCase):
             self.assertEqual(self.access_log(shadow)[0]["details"]["flags"], ["daily_distinct_objects"])
 
     def test_export_limit_approval_lifecycle_and_file_measurement(self):
-        self.upload("单区县.xlsx", upload_file([("合成", FIELDS, [order("APPROVAL", dispatch=5)])]))
+        self.upload("单区县.xlsx", upload_file([("合成", FIELDS, [order("APPROVAL", clock="2026-11-20 05:00:00")])]))
         viewer, _ = self.scoped_viewer()
         account_id = self.client.get("/api/auth/me", headers=viewer).json()["id"]
         uri = "/api/admin/data-access/export-approval"
@@ -553,12 +573,12 @@ class WorkOrderAPI(unittest.TestCase):
 
     def test_admin_full_exports_pass_strict_ordinary_limits_and_keep_associated_orders(self):
         self.upload("整月虚构工单.xlsx", upload_file([("合成", FIELDS, [
-            order("ADMIN-EXPORT-01", dispatch=5), order("ADMIN-EXPORT-02", dispatch=5, county="西湖区"),
+            order("ADMIN-EXPORT-01", clock="2026-11-20 05:00:00"), order("ADMIN-EXPORT-02", clock="2026-11-20 05:00:00", county="西湖区"),
         ])]))
         related = [f"SYNTHETIC-REFERENCE-{index:03d}" for index in range(120)]
         with work_order_audit._audit_connection() as conn:
             conn.execute("""UPDATE wo_audit_evidence SET orders_json=? WHERE id=(
-                SELECT evidence_id FROM wo_audit_hit WHERE rule='R11' AND serial='ADMIN-EXPORT-01'
+                SELECT evidence_id FROM wo_audit_hit WHERE rule='R03' AND serial='ADMIN-EXPORT-01'
             )""", (json.dumps(related),))
         with db.connection() as conn:
             report_id, table_id = conn.execute("""SELECT r.id,json_extract(v.config_json,'$.data_table_id')
@@ -573,7 +593,7 @@ class WorkOrderAPI(unittest.TestCase):
             self.addCleanup(book.close)
             rows = list(book["命中工单明细"].values)
             self.assertIn("ADMIN-EXPORT-02", {row[5] for row in rows[1:]})
-            item = next(row for row in rows[1:] if row[5] == "ADMIN-EXPORT-01" and row[3] == "R11")
+            item = next(row for row in rows[1:] if row[5] == "ADMIN-EXPORT-01" and row[3] == "R03")
             self.assertEqual(item[17].split("、"), related)
             for response in (work,
                              self.client.get(f"/api/datasets/{table_id}/export",headers=self.admin),
@@ -684,7 +704,7 @@ class WorkOrderAPI(unittest.TestCase):
         self.assertEqual(list(data_access.private_dir().glob("delivery-*")), [])
 
     def test_async_import_releases_http_and_preserves_platform_writes_and_old_report(self):
-        self.upload("原记录.xlsx",upload_file([("明细",FIELDS,[order("JX-OLD",dispatch=5)])]))
+        self.upload("原记录.xlsx",upload_file([("明细",FIELDS,[order("JX-OLD",clock="2026-11-20 05:00:00")])]))
         during_audit=Event()
         allow_finish=Event()
 
@@ -694,7 +714,7 @@ class WorkOrderAPI(unittest.TestCase):
                 raise RuntimeError("并发验证未及时释放计算")
             return evaluate(records,month)
 
-        workbook=upload_file([("明细",FIELDS,[order("JX-NEW",dispatch=5)])])
+        workbook=upload_file([("明细",FIELDS,[order("JX-NEW",clock="2026-11-20 05:00:00")])])
         with patch("app.work_order_audit.evaluate",side_effect=pause_audit):
             task=self.enqueue("后台导入.xlsx",workbook)
             self.assertEqual(task["status"],"queued")
@@ -722,7 +742,7 @@ class WorkOrderAPI(unittest.TestCase):
         lease=sqlite3.connect(db.DB_PATH.with_name("work-order-worker-lock.db"))
         try:
             lease.execute("BEGIN IMMEDIATE")
-            task=self.enqueue("恢复导入.xlsx",upload_file([("明细",FIELDS,[order("JX-RECOVER",dispatch=5)])]))
+            task=self.enqueue("恢复导入.xlsx",upload_file([("明细",FIELDS,[order("JX-RECOVER",clock="2026-11-20 05:00:00")])]))
             with db.connection() as conn:
                 conn.execute("UPDATE work_order_import_jobs SET status='running',stage='auditing' WHERE id=?",(task["id"],))
         finally:
@@ -743,20 +763,20 @@ class WorkOrderAPI(unittest.TestCase):
         def versions():
             return {row["month"]:row["revision"] for row in self.get("context")["months"]}
 
-        september=order("JX-SEP",archived="2026-09-20 12:00:00",result="安装失败",dispatch=5)
+        september=order("JX-SEP",archived="2026-09-20 12:00:00",clock="2026-11-20 05:00:00")
         october=order("JX-OCT",archived="2026-10-31 23:30:00",account="装维X",
                       clock="2026-10-31 23:00:00",ended="2026-10-31 23:20:00")
         november=[order("JX-NOV1",archived="2026-11-01 01:00:00",account="装维X",
                         clock="2026-10-31 23:30:00",ended="2026-10-31 23:55:00"),
                   order("JX-NOV2",archived="2026-11-01 01:00:01",account="装维X",
                         clock="2026-11-01 00:00:00",ended="2026-11-01 00:30:00")]
-        december=order("JX-DEC",archived="2026-12-01 12:00:00",result="安装失败",dispatch=5,
+        december=order("JX-DEC",archived="2026-12-01 12:00:00",clock="2026-11-20 05:00:00",
                        city="九江市",county="浔阳区")
         self.upload("初始.xlsx",upload_file([("明细",FIELDS,[september,*november])]))
         initial=versions()
         self.assertEqual(initial,{"2026-09":1,"2026-11":1})
-        untouched_hit=self.get("hits",month="2026-09",city="南昌市",rule="R11")["rows"][0]["id"]
-        self.assertEqual(self.get("summary",month=MONTH)["total"]["hits"]["R03"],0)
+        untouched_hit=self.get("hits",month="2026-09",city="南昌市",rule="R03")["rows"][0]["id"]
+        self.assertEqual(self.get("summary",month=MONTH)["total"]["hits"]["R02"],0)
         self.upload("12月.xlsx",upload_file([("明细",FIELDS,[december])]))
         self.assertEqual(versions(),{**initial,"2026-12":1})
 
@@ -764,14 +784,14 @@ class WorkOrderAPI(unittest.TestCase):
         self.upload("补录10月.xlsx",older)
         expected={"2026-09":1,"2026-10":1,"2026-11":2,"2026-12":1}
         self.assertEqual(versions(),expected)
-        self.assertEqual(self.get("summary",month=MONTH)["total"]["hits"]["R03"],2)
-        self.assertEqual(self.get("staff/rank",month=MONTH,city="南昌市")["rows"][0]["hits"]["R03"],2)
-        self.assertEqual(self.get("hits",month="2026-09",city="南昌市",rule="R11")["rows"][0]["id"],untouched_hit)
+        self.assertEqual(self.get("summary",month=MONTH)["total"]["hits"]["R02"],2)
+        self.assertEqual(self.get("staff/rank",month=MONTH,city="南昌市")["rows"][0]["hits"]["R02"],2)
+        self.assertEqual(self.get("hits",month="2026-09",city="南昌市",rule="R03")["rows"][0]["id"],untouched_hit)
         self.assertTrue(self.upload("相同文件.xlsx",older)["duplicate_file"])
         self.upload("相同工单不同文件.xlsx",upload_file([("重新排列",FIELDS[::-1],[october,*november])]))
         self.assertEqual(versions(),expected)
 
-        replacement=upload_file([("导入到一半失败",FIELDS,[order("JX-ROLLBACK",dispatch=5)])])
+        replacement=upload_file([("导入到一半失败",FIELDS,[order("JX-ROLLBACK",clock="2026-11-20 05:00:00")])])
         with patch("app.work_order_audit._publish_months",side_effect=RuntimeError("测试回滚")):
             with self.assertRaisesRegex(RuntimeError,"测试回滚"):
                 self.upload("回滚.xlsx",replacement)
@@ -787,7 +807,7 @@ class WorkOrderAPI(unittest.TestCase):
                 ended="2026-11-01 00:30:00",account="装维X")
         octo=self.upload("当月.xlsx",upload_file([("独立表",FIELDS,[b,c])]))
         self.assertEqual(octo["unique_total"],2)
-        self.assertEqual(self.snapshot()[0]["R03"],0)
+        self.assertEqual(self.snapshot()[0]["R02"],0)
         sheets=[("汇总",None,[["地市","汇总量"],["南昌",3]]),("第二个表",None,[a]),
                 ("主表",FIELDS,[b,c]),("重复",FIELDS[::-1],[c]),("空表",None,[])]
         blob=upload_file(sheets)
@@ -796,15 +816,15 @@ class WorkOrderAPI(unittest.TestCase):
         self.assertEqual(report["rows_read"],4)
         self.assertEqual(report["unique_total"],3)
         expected=self.snapshot()
-        self.assertEqual(expected[0]["R03"],2)
-        self.assertEqual(expected[1]["东湖区"]["R03"],1)
-        self.assertEqual(expected[1]["西湖区"]["R03"],1)
-        self.assertEqual(expected[2]["R03"],{"JX-2","JX-3"})
+        self.assertEqual(expected[0]["R02"],2)
+        self.assertEqual(expected[1]["东湖区"]["R02"],1)
+        self.assertEqual(expected[1]["西湖区"]["R02"],1)
+        self.assertEqual(expected[2]["R02"],{"JX-2","JX-3"})
         self.assertTrue(self.upload("重复文件.xlsx",blob)["duplicate_file"])
         for sheets in ([("全表",FIELDS,[a,b,c])],[("甲",FIELDS,[a]),("乙",FIELDS[::-1],[b,c])]):
             self.assertEqual(self.upload("一致性.xlsx",upload_file(sheets))["unique_total"],3)
             self.assertEqual(self.snapshot(),expected)
-        matched=self.get("hits",month=MONTH,city="南昌市",rule="R03")["rows"]
+        matched=self.get("hits",month=MONTH,city="南昌市",rule="R02")["rows"]
         hit=self.get("hits/"+str(matched[0]["id"]))
         ref=next(x for x in hit["related"] if x["serial"]=="JX-1")
         self.assertEqual(ref["month"],"2026-10")
@@ -830,7 +850,7 @@ class WorkOrderAPI(unittest.TestCase):
         self.assertEqual(report["total"]["name"],"可见范围合计")
         self.assertEqual(report["total"]["coverage"]["工单"],1)
         self.assertEqual(report["total"]["abnormal_count"],1)
-        rows=self.client.get(url+"hits",headers=scoped,params={"month":MONTH,"city":"南昌市","rule":"R03"}).json()["rows"]
+        rows=self.client.get(url+"hits",headers=scoped,params={"month":MONTH,"city":"南昌市","rule":"R02"}).json()["rows"]
         self.assertEqual([x["serial"] for x in rows],["JX-3"])
         hit=self.client.get(url+"hits/"+str(rows[0]["id"]),headers=scoped).json()
         self.assertTrue(hit["restricted_related"])
@@ -840,12 +860,12 @@ class WorkOrderAPI(unittest.TestCase):
 
         different={**a,"number":"conflicting"}
         partial=self.upload("冲突.xlsx",upload_file([("未确认",None,[["JX-999","任意内容"]]),
-                                                      ("缺调度次数",[f for f in FIELDS if f!="dispatch"],[different])]))
+                                                      ("缺报钟时间",[f for f in FIELDS if f!="clock"],[different])]))
         self.assertEqual(partial["state"],"partial")
         self.assertEqual(partial["sheet_counts"]["review"],1)
-        self.assertIn("R11",partial["sheets"][1]["affected_rules"])
+        self.assertIn("R03",partial["sheets"][1]["affected_rules"])
         self.assertEqual(partial["conflicts"],1)
-        self.assertEqual(self.snapshot()[0]["R03"],0)
+        self.assertEqual(self.snapshot()[0]["R02"],0)
         quality=self.get("quality",month="2026-10",city="南昌市")
         self.assertEqual(sum("关键字段冲突" in row["reason"] for row in quality["rows"]),2)
 
@@ -857,44 +877,101 @@ class WorkOrderAPI(unittest.TestCase):
         self.assertTrue(report["complete"])
         self.assertTrue(all(value==0 for value in report["rows"][0]["hits"].values()))
 
-    def test_r05_import_works_without_terminal_columns_and_deduplicates_work_orders(self):
+    def test_same_type_import_works_without_terminal_columns_and_deduplicates_work_orders(self):
         rows = [order(f"JX-{i}",number="00001",modem=f"设备{i}") for i in range(1,6)]
         base_fields = [f for f in FIELDS if f not in {"modem","stb","mesh","terminal_category","terminal_id"}]
         legacy=self.upload("旧表.xlsx",upload_file([("明细",base_fields,rows)]))
-        self.assertNotIn("R05",legacy["sheets"][0]["affected_rules"])
+        self.assertNotIn("R04",legacy["sheets"][0]["affected_rules"])
         report=self.get("summary",month=MONTH,city="南昌市")["total"]
-        self.assertEqual(report["coverage"]["R05_可参与"],5)
-        self.assertEqual(report["hits"]["R05"],5)
+        self.assertEqual(report["coverage"]["R04_可参与"],5)
+        self.assertEqual(report["hits"]["R04"],5)
         updated=self.upload("终端字段.xlsx",upload_file([("明细",[*base_fields,"modem"],rows)]))
-        self.assertNotIn("R05",updated["sheets"][0]["affected_rules"])
+        self.assertNotIn("R04",updated["sheets"][0]["affected_rules"])
         self.assertNotIn("终端类别",updated["sheets"][0]["missing"])
         self.assertNotIn("终端标识",updated["sheets"][0]["missing"])
         self.assertEqual(updated["conflicts"],0)
         self.assertEqual(updated["unique_total"],5)
         report=self.get("summary",month=MONTH,city="南昌市")["total"]
         self.assertEqual(report["coverage"]["工单"],5)
-        self.assertEqual(report["hits"]["R05"],5)
+        self.assertEqual(report["hits"]["R04"],5)
         rows[0]["modem"]="另一编号"
         duplicate=self.upload("不同设备编号.xlsx",upload_file([("明细",[*base_fields,"modem"],rows)]))
         self.assertEqual(duplicate["conflicts"],0)
-        self.assertEqual(self.get("hits",month=MONTH,city="南昌市",rule="R05")["total"],5)
+        self.assertEqual(self.get("hits",month=MONTH,city="南昌市",rule="R04")["total"],5)
 
-    def test_r05_migration_refreshes_existing_results_without_replacing_other_rule_hits(self):
-        rows = [order(f"JX-{i}",number="00001",dispatch=5) for i in range(5)]
+    def test_same_type_migration_refreshes_existing_results_without_replacing_other_rule_hits(self):
+        rows = [order(f"JX-{i}",number="00001",clock="2026-11-20 05:00:00") for i in range(5)]
         rows.append(order("JX-MISSING",number=""))
         self.upload("旧稽核结果.xlsx",upload_file([("明细",FIELDS,rows)]))
         with db.connection(path=db.work_order_db_path()) as conn:
             conn.execute("DELETE FROM schema_migrations WHERE version='work_order_r05_order_count_v2'")
-            conn.execute("DELETE FROM wo_audit_hit WHERE rule='R05'")
+            conn.execute("DELETE FROM wo_audit_hit WHERE rule='R04'")
             conn.execute("""UPDATE wo_audit_coverage SET counts=json_set(counts,'$.R05_终端缺失',5)""")
-        before = self.get("hits",month=MONTH,city="南昌市",rule="R11")["rows"]
+        before = self.get("hits",month=MONTH,city="南昌市",rule="R03")["rows"]
         work_order_audit.initialize()
         report = self.get("summary",month=MONTH,city="南昌市")["total"]
-        self.assertEqual(report["hits"]["R05"],5)
-        self.assertEqual(report["coverage"]["R05_可参与"],5)
-        self.assertEqual(report["coverage"]["R05_分组字段缺失"],1)
+        self.assertEqual(report["hits"]["R04"],5)
+        self.assertEqual(report["coverage"]["R04_可参与"],5)
+        self.assertEqual(report["coverage"]["R04_分组字段缺失"],1)
         self.assertNotIn("R05_终端缺失",report["coverage"])
-        self.assertEqual(self.get("hits",month=MONTH,city="南昌市",rule="R11")["rows"],before)
+        self.assertEqual(self.get("hits",month=MONTH,city="南昌市",rule="R03")["rows"],before)
+
+    def test_seven_rule_upgrade_republishes_history_and_renumbers_evidence(self):
+        self.upload("旧版月份.xlsx", upload_file([("明细", FIELDS, [
+            order("KEPT", clock="2026-11-20 05:00:00"), order("RETIRED"),
+        ])]))
+        with work_order_audit._audit_connection() as conn:
+            kept = conn.execute("SELECT id,evidence_id FROM wo_audit_hit WHERE serial='KEPT' AND rule='R03'").fetchone()
+            retired = conn.execute("SELECT id FROM wo_audit_row WHERE serial='RETIRED'").fetchone()[0]
+            conn.execute("UPDATE wo_audit_hit SET rule='R04' WHERE id=?", (kept["id"],))
+            conn.executemany("""INSERT INTO wo_audit_hit
+                (month,city,county,rule,serial,reason,values_json,evidence_id,row_id)
+                VALUES(?, '南昌市','东湖区', ?, 'RETIRED','旧规则命中','{}',?,?)""",
+                ((MONTH, rule, kept["evidence_id"], retired) for rule in ("R01","R06","R07","R11")))
+            conn.execute("""INSERT INTO wo_audit_quality(month,city,county,serial,fields,reason,rules,row_id)
+                VALUES(?,'南昌市','东湖区','RETIRED','{}','仅影响旧规则','["R06","R07","R11"]',?)""", (MONTH,retired))
+            conn.execute("DELETE FROM schema_migrations WHERE version=?", (work_order_audit.AUDIT_RULES_MIGRATION,))
+            work_order_audit._publish_months(conn,{MONTH})
+        revision = self.get("context")["months"][0]["revision"]
+        work_order_audit.initialize()
+        self.assertGreater(self.get("context")["months"][0]["revision"], revision)
+        data = self.get("summary",month=MONTH)["total"]
+        self.assertEqual(data["coverage"]["工单"],2)
+        self.assertEqual(data["abnormal_count"],1)
+        self.assertEqual(sum(data["hits"].values()),1)
+        restored = self.get(f"hits/{kept['id']}")
+        self.assertEqual((restored["serial"], restored["rule"]),("KEPT","R03"))
+        self.assertFalse(any(row["reason"]=="仅影响旧规则" for row in self.get("quality",month=MONTH)["rows"]))
+
+    def test_generic_terminal_scope_upgrade_republishes_existing_month(self):
+        common = {"order_type":"有线宽带", "clock":"2026-11-20 05:00:00"}
+        rows = [order("NORMAL", business_type="家庭新装", **common),
+                order("GENERIC", business_type="套餐+泛终端新装", **common)]
+        current_filter = work_order_rules._new_broadband
+
+        def legacy_filter(raw, order_type, product):
+            return current_filter({**raw, "business_type":raw["business_type"].replace("泛终端新装", "新装")},
+                                  order_type, product)
+
+        with patch.object(work_order_rules, "_new_broadband", side_effect=legacy_filter):
+            self.upload("旧口径.xlsx", upload_file([("明细", [*FIELDS, "business_type"], rows)]))
+        self.assertEqual(self.get("hits", month=MONTH, city="南昌市", rule="R03")["total"], 2)
+        with work_order_audit._audit_connection() as conn:
+            conn.execute("DELETE FROM schema_migrations WHERE version=?",
+                         (work_order_audit.AUDIT_GENERIC_TERMINAL_SCOPE_MIGRATION,))
+            sources = [tuple(r) for r in conn.execute("SELECT * FROM wo_audit_source_revision")]
+        revision = self.get("context")["months"][0]["revision"]
+        work_order_audit.initialize()
+        self.assertGreater(self.get("context")["months"][0]["revision"], revision)
+        report = self.get("summary", month=MONTH)["total"]
+        self.assertEqual(report["coverage"]["工单"], 2)
+        self.assertEqual(report["coverage"]["参与稽核"], 1)
+        self.assertEqual(report["abnormal_count"], 1)
+        hits = self.get("hits", month=MONTH, city="南昌市", rule="R03")["rows"]
+        self.assertEqual([r["serial"] for r in hits], ["NORMAL"])
+        with work_order_audit._audit_connection() as conn:
+            self.assertEqual([tuple(r) for r in conn.execute("SELECT * FROM wo_audit_source_revision")], sources)
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM wo_audit_row").fetchone()[0], 2)
 
     def test_school_statistics_and_admin_only_workbook_details(self):
         phone="00123456789"
@@ -902,11 +979,12 @@ class WorkOrderAPI(unittest.TestCase):
         school="启明职业技术学院南校区1栋101室"
         second_school="启明职业技术学院北校区2栋202室"
         rows=[
-            order("JX-1", number=phone, account="装维1", address=address, standard=address, lat="28.101", ended=""),
+            order("JX-1", number=phone, account="装维1", address=address, standard=address,
+                  lat="28.1010000000000", lon="115.1000000000000", ended=""),
             order("HIDDEN-2", number="00123456782", account="装维1", county="西湖区"),
             order("HIDDEN-3", number="00123456783", account="装维1", county="西湖区"),
-            order("HIDDEN-4", city="九江市", county="浔阳区", dispatch=5),
-            order("HIDDEN-5", archived="2026-12-01 12:00:00", dispatch=5),
+            order("HIDDEN-4", city="九江市", county="浔阳区", clock="2026-11-20 05:00:00"),
+            order("HIDDEN-5", archived="2026-12-01 12:00:00", clock="2026-12-01 05:00:00", lat="", lon=""),
             order("SCHOOL-1",address=address,standard=school,lat="28.102"),
             order("SCHOOL-2",address=second_school,standard=second_school,county="西湖区",lat="28.103"),
             order("SCHOOL-3",address=school,standard=school,city="九江市",county="浔阳区",lat="29.12"),
@@ -959,28 +1037,28 @@ class WorkOrderAPI(unittest.TestCase):
         limited_schools=list(limited["学校地址豁免"].values)
         self.assertEqual([row[:4] for row in limited_schools],[
             ("归档月份","地市","区县","豁免工单数"),
-            (MONTH,"南昌市","地市小计",1),(MONTH,"南昌市","东湖区",1),
-            (MONTH,"南昌市","东湖区",1),(MONTH,"范围合计",None,1)])
+            (MONTH,"南昌市","地市小计",2),(MONTH,"南昌市","东湖区",2),
+            (MONTH,"南昌市","东湖区",2),(MONTH,"范围合计",None,2)])
         self.assertEqual(limited_schools[0][4],"学校名称")
         self.assertEqual(limited_schools[3][4],"启明职业技术学院")
         self.assertFalse(self.client.get("/api/work-order-audit/context",headers=scoped).json()["can_export_details"])
         scoped_summary=self.client.get("/api/work-order-audit/school/summary",headers=scoped,params={"month":MONTH,"city":"南昌市"}).json()
-        self.assertEqual(scoped_summary,{"rows":[{"city":"南昌市","name":"东湖区","count":1}],"total":1})
+        self.assertEqual(scoped_summary,{"rows":[{"city":"南昌市","name":"东湖区","count":2}],"total":2})
         scoped_params={"month":MONTH,"city":"南昌市","county":"东湖区"}
         scoped_details=self.client.get("/api/work-order-audit/school/details",headers=scoped,params=scoped_params).json()
-        self.assertEqual(scoped_details["total"],1)
+        self.assertEqual(scoped_details["total"],2)
         self.assertEqual(scoped_details["rows"][0]["serial"],"SCHOOL-1")
         self.assertEqual(scoped_details["rows"][0]["addresses"],{"人工干预标准地址":school[:7]+"****"})
-        self.assertEqual(scoped_details["rows"][0]["rules"],["R03","R06","R08","R09","R10"])
+        self.assertEqual(scoped_details["rows"][0]["rules"],list(work_order_audit.RULES))
         self.assertEqual(scoped_details["rows"][0]["school"],"启明职业技术学院")
         schools=self.get("school/summary",**scoped_params)
-        self.assertEqual(schools,{"rows":[{"city":"南昌市","county":"东湖区","name":"启明职业技术学院","count":1}],"total":1})
-        self.assertEqual(self.get("school/details",**scoped_params,school="启明职业技术学院")["total"],1)
+        self.assertEqual(schools,{"rows":[{"city":"南昌市","county":"东湖区","name":"启明职业技术学院","count":2}],"total":2})
+        self.assertEqual(self.get("school/details",**scoped_params,school="启明职业技术学院")["total"],2)
         self.assertEqual(self.get("school/details",**scoped_params,school="其他学院")["total"],0)
         staff=self.client.get("/api/work-order-audit/staff/rank",headers=scoped,params={"month":MONTH}).json()
         self.assertEqual([(r["account"],r["counties"],r["order_count"]) for r in staff["rows"]],[("装维1",["东湖区"],1)])
-        self.assertEqual(self.get("school/summary",month=MONTH)["total"],3)
-        self.assertEqual(self.get("school/summary",month=MONTH,city="南昌市")["total"],2)
+        self.assertEqual(self.get("school/summary",month=MONTH)["total"],4)
+        self.assertEqual(self.get("school/summary",month=MONTH,city="南昌市")["total"],3)
         self.assertEqual(self.get("school/details",**scoped_params)["rows"][0]["addresses"],{"人工干预标准地址":school})
 
         full=export(self.admin)
@@ -988,30 +1066,36 @@ class WorkOrderAPI(unittest.TestCase):
         first=next(r for r in full_hits if r["工单流水号"]=="JX-1")
         self.assertEqual(first["接入号码"],phone)
         self.assertEqual(first["安装地址"],address)
+        self.assertEqual(
+            [first[key] for key in ("经度", "纬度", "报钟时间", "归档时间")],
+            ["115.1000000000000", "28.1010000000000", "2026-11-20 09:00:00", "2026-11-20 12:00:00"],
+        )
         self.assertIn("HIDDEN-2",first["关联工单号"])
         self.assertEqual({r["工单流水号"] for r in full_hits},{"JX-1","HIDDEN-2","HIDDEN-3","HIDDEN-4"})
         school_sheet=list(full["学校地址豁免"].values)
         detail_index=next(i for i,r in enumerate(school_sheet) if len(r)>3 and r[3]=="工单流水号")
         school_rows={r[3]:r for r in school_sheet[detail_index+1:]}
-        self.assertEqual(set(school_rows),{"SCHOOL-1","SCHOOL-2","SCHOOL-3"})
+        self.assertEqual(set(school_rows),{"SCHOOL-1","SCHOOL-2","SCHOOL-3","SCHOOL-FAILED"})
         self.assertIsNone(school_rows["SCHOOL-1"][5])
-        self.assertEqual(school_rows["SCHOOL-1"][6:],(school,"R03、R06、R08、R09、R10","启明职业技术学院"))
+        self.assertEqual(school_rows["SCHOOL-1"][6:],(school,"、".join(work_order_audit.RULES),"启明职业技术学院"))
         self.assertEqual(school_rows["SCHOOL-2"][5:7],(second_school,second_school))
-        self.assertEqual({r["工单流水号"] for r in entries(export(self.admin,"2026-12"),"命中工单明细")},{"HIDDEN-5"})
+        december = entries(export(self.admin,"2026-12"), "命中工单明细")
+        self.assertEqual({r["工单流水号"] for r in december}, {"HIDDEN-5"})
+        self.assertTrue(all(r[key] is None for r in december for key in ("经度", "纬度")))
         rank=self.get("staff/rank",month=MONTH)["rows"]
         staff_details=entries(full,"装维个人稽核情况")
         self.assertEqual([(r["装维工号"],r["命中工单总数"]) for r in staff_details],
                          [(r["account"],r["order_count"]) for r in rank])
-        self.assertTrue(all(r["归档月份"]==MONTH and "R11 调度次数≥5" in r for r in staff_details))
+        self.assertTrue(all(r["归档月份"]==MONTH and "R03 凌晨报钟" in r for r in staff_details))
 
     def test_staff_rollups_count_people_and_rank_unique_orders(self):
         orders=[
             order("JX-1",account="001",created="2026-11-13 12:00:00",dispatch=5,
                   clock="2026-11-20 00:00:00",ended="2026-11-20 00:08:00"),
-            order("JX-2",account="001",county="西湖区",result="安装失败",dispatch=5),
-            order("JX-3",account="002",result="安装失败",dispatch=5),
-            order("JX-4",account="",result="安装失败",dispatch=5),
-            order("JX-5",account="003",result="安装失败",dispatch=5,archived="2026-12-01 00:00:00"),
+            order("JX-2",account="001",county="西湖区",clock="2026-11-20 05:00:00"),
+            order("JX-3",account="002",clock="2026-11-20 05:00:00"),
+            order("JX-4",account="",clock="2026-11-20 05:00:00"),
+            order("JX-5",account="003",clock="2026-11-20 05:00:00",archived="2026-12-01 00:00:00"),
         ]
         self.upload("人员稽核.xlsx",upload_file([("明细",FIELDS,orders)]))
         cities=self.get("staff/summary",month=MONTH)
@@ -1025,12 +1109,12 @@ class WorkOrderAPI(unittest.TestCase):
         first=rank["rows"][0]
         self.assertEqual((first["account"],first["order_count"]),("001",2))
         self.assertEqual(first["counties"],["东湖区","西湖区"])
-        self.assertEqual(first["hits"]["R11"],2)
-        self.assertEqual(first["hits"]["R09"],1)
-        self.assertEqual(sum(first["hits"].values()),5)
+        self.assertEqual(first["hits"]["R03"],2)
+        self.assertEqual(first["hits"]["R06"],1)
+        self.assertEqual(sum(first["hits"].values()),3)
         self.assertEqual(self.get("staff/rank",month=MONTH,city="南昌市",page=2,size=1)["rows"][0]["account"],"002")
         west=self.get("staff/rank",month=MONTH,city="南昌市",county="西湖区")["rows"]
-        self.assertEqual([(r["account"],r["order_count"],r["hits"]["R09"]) for r in west],[("001",1,0)])
+        self.assertEqual([(r["account"],r["order_count"],r["hits"]["R06"]) for r in west],[("001",1,0)])
         response=self.client.get("/api/work-order-audit/export",headers=self.admin,params={"month":MONTH})
         self.assertEqual(response.status_code,200)
         book=load_workbook(BytesIO(response.content),read_only=True)
@@ -1040,7 +1124,7 @@ class WorkOrderAPI(unittest.TestCase):
         first_export=dict(zip(headers,next(records),strict=True))
         self.assertEqual(first_export["装维工号"],"001")
         self.assertEqual(first_export["命中工单总数"],2)
-        self.assertEqual(first_export["R11 调度次数≥5"],2)
+        self.assertEqual(first_export["R03 凌晨报钟"],2)
         district_counts=[r[-1] for r in book["人员汇总"].values if r[1]=="区县"]
         self.assertEqual(sum(district_counts),3)
         self.assertEqual(list(book["人员汇总"].values)[-1][-1],2)
@@ -1082,7 +1166,7 @@ class WorkOrderAPI(unittest.TestCase):
                 self.assertNotIn(sensitive,result.text)
             return self.get(path),result.json()
 
-        full, masked = detail_pair("R05")
+        full, masked = detail_pair("R04")
         self.assertEqual(full["values"]["接入号码"],number)
         self.assertEqual(masked["values"]["接入号码"],"138****5678")
         self.assertEqual(masked["raw"]["接入号码"],"138****5678")
@@ -1099,13 +1183,10 @@ class WorkOrderAPI(unittest.TestCase):
         self.assertEqual(masked["raw"]["安装地址"],first_address[:7]+"****")
         self.assertEqual(masked["raw"]["人工干预标准地址"],first_address[:7]+"****")
         self.assertEqual(masked["raw"]["纬度"],"****")
-        full, masked = detail_pair("R06")
+        full, masked = detail_pair("R05")
         self.assertEqual(full["values"]["具体地址"],first_address)
         self.assertEqual(masked["values"]["具体地址"],first_address[:7]+"****")
-        _, masked = detail_pair("R07")
-        self.assertEqual(masked["values"]["坐标"],"****")
-        self.assertTrue(masked["related"][0]["values"]["识别楼栋"].endswith("****"))
-        full, masked = detail_pair("R10")
+        full, masked = detail_pair("R07")
         for clear, hidden in zip(full["values"]["双方工单"],masked["values"]["双方工单"],strict=True):
             self.assertEqual(hidden["地址"],clear["地址"][:7]+"****")
             self.assertEqual(hidden["地址来源"],clear["地址来源"])
@@ -1122,7 +1203,7 @@ class WorkOrderAPI(unittest.TestCase):
         total=report["total"]
         self.assertEqual(total["name"],"全省总计")
         self.assertEqual(total["coverage"]["工单"],3)
-        self.assertEqual(sum(total["hits"].values()),4)
+        self.assertEqual(sum(total["hits"].values()),2)
         self.assertEqual(total["abnormal_count"],1)
         self.assertAlmostEqual(total["abnormal_rate"],1/3)
         by_city={r["name"]:r for r in report["rows"]}
@@ -1132,8 +1213,8 @@ class WorkOrderAPI(unittest.TestCase):
 
     def test_denominator_excludes_records_without_a_reliable_archive_assignment(self):
         rows=[
-            order("JX-1",result="安装失败",dispatch=5),
-            order("JX-2",lat="",dispatch=5),
+            order("JX-1",clock="2026-11-20 05:00:00"),
+            order("JX-2",lat="",clock="2026-11-20 05:00:00"),
             order("JX-3",dispatch=5),
             order("JX-3",dispatch=6),
             order("",dispatch=5),
@@ -1147,7 +1228,7 @@ class WorkOrderAPI(unittest.TestCase):
         self.assertEqual(report["total"]["abnormal_rate"],1)
         city=self.get("summary",month=MONTH,city="南昌市")
         self.assertEqual(city["total"]["coverage"]["工单"],2)
-        self.assertEqual([hit["serial"] for hit in self.get("hits",month=MONTH,city="南昌市",rule="R11")["rows"]],["JX-1","JX-2"])
+        self.assertEqual([hit["serial"] for hit in self.get("hits",month=MONTH,city="南昌市",rule="R03")["rows"]],["JX-1","JX-2"])
 
     def test_three_sheet_layouts_in_independent_databases(self):
         rows=[order(f"JX-{i}",account="测试装维",number=f"0{i}",county="西湖区" if i==2 else "东湖区")
@@ -1174,7 +1255,7 @@ class WorkOrderAPI(unittest.TestCase):
                     self.client,self.admin=old_client,old_admin
         self.assertEqual(snapshots[0],snapshots[1])
         self.assertEqual(snapshots[1],snapshots[2])
-        self.assertEqual(snapshots[0][2]["R03"],{"JX-1","JX-2","JX-3"})
+        self.assertEqual(snapshots[0][2]["R02"],{"JX-1","JX-2","JX-3"})
 
 
 if __name__=="__main__":

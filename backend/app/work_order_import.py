@@ -38,12 +38,11 @@ SUPPLEMENTAL_FIELDS = {"business_type", "access_account"}
 OPTIONAL_FIELDS = SUPPLEMENTAL_FIELDS | LEGACY_TERMINAL_FIELDS
 TERMINAL_SOURCES = {"modem", "stb", "mesh"}
 RULE_FIELDS = {
-    "R01": {"created"}, "R02": {"county","lat","lon","order_type"},
-    "R03": {"clock","account","number"}, "R04": {"clock"},
-    "R05": {"number","product","order_type"},
-    "R06": {"number","product","order_type"}, "R07": {"lat","lon","address","order_type"},
-    "R08": {"order_type"}, "R09": {"ended","clock","order_type"},
-    "R10": {"account","ended","clock","order_type"}, "R11": {"dispatch"},
+    "R01": {"county","lat","lon","order_type"},
+    "R02": {"clock","account","number"}, "R03": {"clock"},
+    "R04": {"number","product","order_type"},
+    "R05": {"order_type"}, "R06": {"ended","clock","order_type"},
+    "R07": {"account","ended","clock","order_type"},
 }
 ZONE = ZoneInfo(TIMEZONE)
 EPOCH = datetime(1970, 1, 1)
@@ -292,10 +291,10 @@ def inspect_workbook(path: Path, consume):
             entry["affected_rules"] = [
                 rule for rule, fields in RULE_FIELDS.items()
                 if not fields <= positions.keys()
-                or (rule in {"R06","R08","R10"} and not possible_address)
-                or (rule in {"R08","R09"} and not ("business_type" in positions or "product" in positions))
-                or (rule == "R10" and not {"access_account", "number"} & positions.keys())
-                or (rule=="R02" and not possible_community)
+                or (rule in {"R05","R07"} and not possible_address)
+                or not ("order_type" in positions and ("business_type" in positions or "product" in positions))
+                or (rule == "R07" and not {"access_account", "number"} & positions.keys())
+                or (rule=="R01" and not possible_community)
             ]
             entry["status"] = "imported"
             from itertools import chain

@@ -437,6 +437,7 @@ export default function AccountChangeAudit({user}:{user:CurrentUser}){
     </section>}
     {tab==='rules'&&<section className={panel+' space-y-3 text-sm'}><h2 className="font-semibold">稽核口径</h2>
       <p><strong>疑似线下移机</strong>　确认机房变化，且未匹配到变更后地市的合格成功移机工单。同区县换机房也参与稽核。</p>
+      <p><strong>移机工单识别（V1.1）</strong>　匹配同一账号、变更后地市和采集区间内的安装成功工单。产品类型为「有线宽带」时，业务类型须包含「移机」。产品类型为「移机」或「IPTV业务」时，业务类型不限。</p>
       <p><strong>疑似账号漂移</strong>　同一变更后 SN 对应两个或以上不同账号。涉及多个变更后地市时单列重点核查。</p>
       <p><strong>疑似终端遗失</strong>　前后 SN 不同，期间有合格成功换机单的光猫编号可比对，且均与变更后 SN 不一致。</p>
       <p><strong>采集区间</strong>　日期统一取北京时间当天 00:00。工单时间应晚于前采集时点，且不晚于后采集时点。优先取施工结束时间，缺失时取归档时间。</p>

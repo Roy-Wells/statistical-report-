@@ -138,9 +138,9 @@ try{
   await waitText('全省总计');
   await waitText('已剔除 39,379 单换机工单');
   assert(await run("document.querySelector('tfoot').innerText.includes('188,099')"));
-  const displayedR05Total=await run(`(() => {
+  const displayedR04Total=await run(`(() => {
     const table = document.querySelector('table');
-    const index = [...table.tHead.rows[0].cells].findIndex(cell => cell.innerText.startsWith('R05'));
+    const index = [...table.tHead.rows[0].cells].findIndex(cell => cell.innerText.startsWith('R04'));
     return Number(table.tFoot.rows[0].cells[index].textContent.trim().replace(/,/g,''));
   })()`);
   await button('口径说明');
@@ -155,10 +155,10 @@ try{
   await button('南昌市');
   await waitText('南昌市区县汇总');
   const numberButton=await run(`(()=>{
-    const found=[...document.querySelectorAll('button[aria-label]')].find(b=>/R03 [1-9][0-9]*单/.test(b.getAttribute('aria-label')||''));
+    const found=[...document.querySelectorAll('button[aria-label]')].find(b=>/R02 [1-9][0-9]*单/.test(b.getAttribute('aria-label')||''));
     if(!found)return false;found.click();return true;
   })()`);
-  assert(numberButton,'区县 R03 数值可点击');
+  assert(numberButton,'区县 R02 数值可点击');
   await waitText('计算依据与关联工单');
   await button('计算依据与关联工单');
   await waitText('查看工单原始字段');
@@ -166,7 +166,7 @@ try{
   await button('返回命中工单');await waitText('计算依据与关联工单');
   await button('返回汇总');await waitText('南昌市区县汇总');
   assert.equal(await run("document.querySelector('input[aria-label=归档月份]').value"),'2026-11');
-  await button('数据质量异常');await waitText('R02 坐标覆盖');await waitText('R07 坐标覆盖');
+  await button('数据质量异常');await waitText('R01 坐标覆盖');
   console.log('网页导航、月份、地市/区县下钻、指标明细、证据、回退和数据质量页通过');
 
   // Reconcile every cell with the actual API results served to the website.
@@ -177,11 +177,11 @@ try{
   assert.equal(all.rows.length,11);
   assert.equal(all.total.coverage['工单'],188099);
   assert.equal(all.total.coverage['剔除换机'],39379);
-  assert(all.total.coverage['R05_可参与']>0);
-  assert.equal(all.total.hits.R05,106);
-  assert.equal(displayedR05Total,all.total.hits.R05);
-  console.log('R05样表核验',JSON.stringify({参与:all.total.coverage['R05_可参与'],命中:all.total.hits.R05,
-    分组字段缺失:all.total.coverage['R05_分组字段缺失']??0}));
+  assert(all.total.coverage['R04_可参与']>0);
+  assert.equal(all.total.hits.R04,106);
+  assert.equal(displayedR04Total,all.total.hits.R04);
+  console.log('R04样表核验',JSON.stringify({参与:all.total.coverage['R04_可参与'],命中:all.total.hits.R04,
+    分组字段缺失:all.total.coverage['R04_分组字段缺失']??0}));
   assert.equal(all.total.abnormal_count,all.rows.reduce((n,r)=>n+r.abnormal_count,0));
   assert.equal(all.total.abnormal_rate,all.total.abnormal_count/188099);
   const cityRow=all.rows.find(r=>r.name==='南昌市');
@@ -278,7 +278,7 @@ with open(sys.argv[1], 'rb') as file:
     assert school[0][4] == '学校名称'
     assert sum(row[3] for row in school[1:start] if len(row) > 4 and row[4]) == int(sys.argv[4])
     assert len(school[start+1:]) == int(sys.argv[4])
-    assert all((row[5] or row[6]) and row[7] == 'R03、R06、R08、R09、R10' and row[8] for row in school[start+1:])
+    assert all((row[5] or row[6]) and row[7] == 'R02、R06、R06、R07、R08' and row[8] for row in school[start+1:])
     people = list(book['人员汇总'].values)
     assert people[-1][1] == '范围合计' and people[-1][4] == int(sys.argv[5])
     personal = iter(book['装维个人稽核情况'].values)

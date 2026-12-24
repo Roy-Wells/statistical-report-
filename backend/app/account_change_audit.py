@@ -25,7 +25,7 @@ from .work_order_import import city_name, civil_time, key, text
 
 PHYSICAL = db.ACCOUNT_CHANGE_REGISTRY
 FIELDS = {"地市": "city", "区县": "county"}
-RULE_VERSION = "1.0"
+RULE_VERSION = "1.1"
 RULES = {"offline": "疑似线下移机", "drift": "疑似账号漂移",
          "crosssn": "不同地市使用同一SN登陆（需重点核查）", "lost": "疑似终端遗失"}
 REGIONAL = {"offline", "drift"}
@@ -408,7 +408,7 @@ def _order_kind(raw):
     if (product, order) in SWAP_TYPES:
         return "swap"
     business = key(raw["business_type"]) if "business_type" in raw else order
-    if product == "有线宽带" and "移机" in business:
+    if product in {"移机", "iptv业务"} or (product == "有线宽带" and "移机" in business):
         return "move"
     return ""
 

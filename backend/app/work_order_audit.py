@@ -31,13 +31,20 @@ from .db import audit, connection, now_text, work_order_db_path
 from .payroll_service import JIANGXI_CITIES
 from .work_order_import import HEADERS, SUPPLEMENTAL_FIELDS, city_name, civil_time, fingerprint, inspect_workbook, text
 from .work_order_rules import (
-    COORD_RULES, RULES, SCHOOL_EXEMPT_RULES, UNKNOWN, UNKNOWN_SCHOOL, evaluate, is_replacement,
-    parse_address, school_address_fields, school_name,
+    RULES, SCHOOL_EXEMPT_RULES, UNKNOWN, UNKNOWN_SCHOOL, evaluate, exclusion_reason, is_replacement,
+    school_address_fields, school_name,
 )
 
 PHYSICAL = db.WORK_ORDER_REGISTRY
 log=logging.getLogger(__name__)
 AUDIT_DATABASE_MIGRATION = "work_order_dedicated_database_v1"
+AUDIT_SCOPE_MIGRATION = "work_order_broadband_install_scope_v1"
+AUDIT_RULES_MIGRATION = "work_order_seven_rules_v1"
+AUDIT_GENERIC_TERMINAL_SCOPE_MIGRATION = "work_order_exclude_generic_terminal_install_v1"
+_LEGACY_RULE_NUMBERS = {
+    "R02": "R01", "R03": "R02", "R04": "R03", "R05": "R04",
+    "R08": "R05", "R09": "R06", "R10": "R07",
+}
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS schema_migrations (
   version TEXT PRIMARY KEY, description TEXT NOT NULL, applied_at TEXT NOT NULL
@@ -174,8 +181,14 @@ def initialize():
                                ("work_order_scope_and_terminal_v2","换机剔除及R05/R08/R09/R10口径调整",now)).rowcount
         updated |= conn.execute("INSERT OR IGNORE INTO schema_migrations VALUES(?,?,?)",
                                 ("work_order_school_address_v1","学校地址不参与R03/R06/R08/R09/R10",now)).rowcount
+        updated |= conn.execute("INSERT OR IGNORE INTO schema_migrations VALUES(?,?,?)",
+                                (AUDIT_SCOPE_MIGRATION,"11项稽核仅适用非9开头、非学校宿舍地址的有线宽带新装",now)).rowcount
+        updated |= conn.execute("INSERT OR IGNORE INTO schema_migrations VALUES(?,?,?)",
+                                (AUDIT_GENERIC_TERMINAL_SCOPE_MIGRATION,"全部稽核剔除业务类型包含泛终端新装的工单",now)).rowcount
         r05_changed = conn.execute("INSERT OR IGNORE INTO schema_migrations VALUES(?,?,?)",
                                    ("work_order_r05_order_count_v2","R05按接入号码、订单类型和产品类型统计工单",now)).rowcount
+        renumbered = conn.execute("INSERT OR IGNORE INTO schema_migrations VALUES(?,?,?)",
+                                  (AUDIT_RULES_MIGRATION,"剔除原R01、R06、R07、R11，剩余指标顺序编号R01至R07",now)).rowcount
         school_index = conn.execute("INSERT OR IGNORE INTO schema_migrations VALUES(?,?,?)",
                                     ("work_order_school_statistics_v1","学校地址豁免统计与明细",now)).rowcount
         if "school_name" not in {row["name"] for row in conn.execute("PRAGMA table_info(wo_audit_school_exemption)")}:
@@ -188,14 +201,16 @@ def initialize():
             restored = conn.execute("INSERT OR IGNORE INTO schema_migrations VALUES(?,?,?)",
                                     ("work_order_quality_restore","恢复按指标判定数据质量的稽核口径",now))
             updated |= restored.rowcount
-        if updated and conn.execute("SELECT 1 FROM wo_audit_row LIMIT 1").fetchone():
+        if (updated or (renumbered and r05_changed)) and conn.execute("SELECT 1 FROM wo_audit_row LIMIT 1").fetchone():
             _recompute(conn)
         else:
-            if r05_changed:
-                _recompute_r05(conn)
+            if renumbered:
+                _renumber_legacy_results(conn)
+            elif r05_changed:
+                _recompute_same_type(conn)
             if school_index:
                 _rebuild_school_exemptions(conn)
-        if updated or r05_changed or school_index or month_index:
+        if updated or r05_changed or renumbered or school_index or month_index:
             _publish_months(conn,_stored_months(conn))
         source_index = conn.execute("INSERT OR IGNORE INTO schema_migrations VALUES(?,?,?)",
                                     ("work_order_source_revision_v1","原始工单月份版本",now)).rowcount
@@ -298,10 +313,9 @@ def _rebuild_school_exemptions(conn, *, affected_only=False):
     def exemptions():
         for row in rows:
             raw=json.loads(row["raw"])
-            if text(raw.get("result"))=="安装成功" and not is_replacement(raw):
+            if text(raw.get("result")) in {"安装成功", "安装失败"} and exclusion_reason(raw) == "剔除学校宿舍":
                 fields=school_address_fields(raw)
-                if fields:
-                    yield (row["id"],row["month"],row["city"],row["county"],row["serial"],dump(fields),school_name(raw,fields))
+                yield (row["id"],row["month"],row["city"],row["county"],row["serial"],dump(fields),school_name(raw,fields))
 
     conn.executemany("""INSERT INTO wo_audit_school_exemption(row_id,month,city,county,serial,address_fields,school_name)
                      VALUES (?,?,?,?,?,?,?)""",exemptions())
@@ -392,24 +406,52 @@ def _save_city_result(conn, month, city, result, ids):
                       for serial,serial_county,fields,reason,rules in result.quality))
 
 
-def _recompute_r05(conn):
+def _renumber_legacy_results(conn):
+    # Retained rules have the same input scope and evidence. Move their original
+    # rows to the new numbers before republishing the deduplicated summaries.
+    conn.execute("CREATE TEMP TABLE audit_rule_numbers (old TEXT PRIMARY KEY, new TEXT NOT NULL)")
+    conn.executemany("INSERT INTO audit_rule_numbers VALUES(?,?)", _LEGACY_RULE_NUMBERS.items())
+    conn.execute("DELETE FROM wo_audit_hit WHERE rule NOT IN (SELECT old FROM audit_rule_numbers)")
+    conn.execute("UPDATE wo_audit_hit SET rule='old-'||rule")
+    conn.execute("""UPDATE wo_audit_hit SET rule=(
+                    SELECT new FROM audit_rule_numbers WHERE old=substr(wo_audit_hit.rule,5))""")
+    conn.execute("""UPDATE wo_audit_quality SET rules=(
+                    SELECT json_group_array(n.new) FROM json_each(wo_audit_quality.rules) j
+                    JOIN audit_rule_numbers n ON n.old=j.value)""")
+    conn.execute("DELETE FROM wo_audit_quality WHERE rules='[]'")
+    for row in conn.execute("SELECT month,city,county,counts FROM wo_audit_coverage").fetchall():
+        counts = {}
+        for key, value in json.loads(row["counts"]).items():
+            prefix, separator, suffix = key.partition("_")
+            if separator and re.fullmatch(r"R\d{2}", prefix):
+                if prefix in _LEGACY_RULE_NUMBERS:
+                    counts[_LEGACY_RULE_NUMBERS[prefix] + separator + suffix] = value
+            else:
+                counts[key] = value
+        conn.execute("UPDATE wo_audit_coverage SET counts=? WHERE month=? AND city=? AND county=?",
+                     (dump(counts), row["month"], row["city"], row["county"]))
+    conn.execute("DELETE FROM wo_audit_evidence WHERE id NOT IN (SELECT evidence_id FROM wo_audit_hit)")
+    conn.execute("DROP TABLE audit_rule_numbers")
+
+
+def _recompute_same_type(conn):
     # If removing the terminal check resolves a previously disputed order, every
     # rule must be evaluated against the newly available order.
     if next(_enriched_cases(conn), None) is not None:
         _recompute(conn)
         return
-    conn.execute("DELETE FROM wo_audit_hit WHERE rule='R05'")
-    conn.execute("DELETE FROM wo_audit_quality WHERE rules=?",(dump(("R05",)),))
+    conn.execute("DELETE FROM wo_audit_hit WHERE rule='R04'")
+    conn.execute("DELETE FROM wo_audit_quality WHERE rules=?",(dump(("R04",)),))
     conn.execute("""UPDATE wo_audit_quality SET rules=(
-                       SELECT json_group_array(value) FROM json_each(wo_audit_quality.rules) WHERE value<>'R05'
-                   ) WHERE instr(rules,'"R05"')>0 AND rules<>?""",(dump(tuple(RULES)),))
+                       SELECT json_group_array(value) FROM json_each(wo_audit_quality.rules) WHERE value<>'R04'
+                   ) WHERE instr(rules,'"R04"')>0 AND rules<>?""",(dump(tuple(RULES)),))
     conn.execute("""UPDATE wo_audit_coverage SET counts=json_remove(counts,
-                    '$.R05_终端缺失','$.R05_分组字段缺失','$.R05_可参与')""")
+                    '$.R05_终端缺失','$.R04_分组字段缺失','$.R04_可参与')""")
     cities = [row[0] for row in conn.execute("SELECT DISTINCT city FROM wo_audit_coverage")]
     for city in cities:
         records,ids = _city_records(conn,city)
         for month in sorted({record[2] for record in records}):
-            result = evaluate((record for record in records if record[2]<=month),month,r05_only=True)
+            result = evaluate((record for record in records if record[2]<=month),month,same_type_only=True)
             _save_city_result(conn,month,city,result,ids)
             conn.executemany("""UPDATE wo_audit_coverage SET counts=json_patch(counts,?)
                                WHERE month=? AND city=? AND county=?""",
@@ -521,7 +563,7 @@ def _apply_import(conn, path, filename, digest, user, claimed, progress):
             _publish_months(conn,set())
             action="work_order_audit.coverage"
         total,valid=conn.execute("SELECT COUNT(*),COUNT(row_id) FROM wo_audit_case").fetchone()
-        return {**meta,"duplicate_file":True,"unique_total":total},action,valid
+        return {**present_import_metadata(meta),"duplicate_file":True,"unique_total":total},action,valid
     cursor=conn.execute("""INSERT INTO wo_audit_import(digest,filename,created_at,created_by,metadata)
                            VALUES(?,?,?,?,?)""",(digest,filename,now_text(),user["id"],"{}"))
     identifier=cursor.lastrowid
@@ -582,7 +624,8 @@ def _apply_import(conn, path, filename, digest, user, claimed, progress):
           "sheet_counts":{k:extent[k] for k in ("imported","skipped","review")},
           "state":"empty" if not rows_read else "partial" if extent["review"] or missing_fields else "imported",
           "can_confirm_coverage":can_confirm,"verified_range":claimed if can_confirm else None,
-          "cities":sorted(valid_cities),"months":dict(months),"unassigned":dict(affected)}
+          "cities":sorted(valid_cities),"months":dict(months),"unassigned":dict(affected),
+          "rule_catalog":AUDIT_RULES_MIGRATION}
     conn.execute("UPDATE wo_audit_import SET metadata=? WHERE id=?",(dump(meta),identifier))
     if progress:
         progress("publishing")
@@ -597,11 +640,21 @@ def _apply_import(conn, path, filename, digest, user, claimed, progress):
     return meta,"work_order_audit.import",total-conflicts
 
 
+def present_import_metadata(meta):
+    if meta.get("rule_catalog") == AUDIT_RULES_MIGRATION:
+        return meta
+    return {**meta, "rule_catalog": AUDIT_RULES_MIGRATION, "sheets": [
+        {**sheet, "affected_rules": [_LEGACY_RULE_NUMBERS[rule] for rule in sheet.get("affected_rules", [])
+                                     if rule in _LEGACY_RULE_NUMBERS]}
+        for sheet in meta.get("sheets", [])
+    ]}
+
+
 def imports(user):
     if user["role"]!="admin":
         raise HTTPException(403,"只有管理员可查看导入记录")
     with _audit_connection(permissions=True) as conn:
-        return [dict(json.loads(r[0]),created_at=r[1]) for r in conn.execute(
+        return [dict(present_import_metadata(json.loads(r[0])),created_at=r[1]) for r in conn.execute(
             "SELECT metadata,created_at FROM wo_audit_import ORDER BY id DESC LIMIT 30")]
 
 
@@ -741,7 +794,7 @@ def _summary(conn, user, month, city="", *, by_county=False, county=""):
     total=region("区县合计" if by_county else "全省总计" if user["role"]=="admin" else "可见范围合计",city)
     for row in rows:
         coverage=row["coverage"]
-        row["complete"]=confirmed.get(row["city"],False) and not (coverage["R05_分组字段缺失"] or coverage["R08_R09_类型缺失"])
+        row["complete"]=confirmed.get(row["city"],False) and not (coverage["R04_分组字段缺失"] or coverage["稽核类型缺失"])
         archived=coverage["工单"]
         row["abnormal_rate"]=row["abnormal_count"]/archived if archived else None
         total["coverage"].update(coverage)
@@ -993,6 +1046,7 @@ _DETAIL_COLUMNS = {
     "product":"产品类型", "order_type":"PBOSS订单类型", "business_type":"PBOSS业务类型",
     "address":"安装地址", "standard":"人工干预标准地址",
 }
+_DETAIL_FIELD_KEYS = ("lon", "lat", "clock")
 _DETAIL_SHEET_LIMIT = 1_048_575  # Reserve the first row for the column headings.
 
 
@@ -1032,8 +1086,8 @@ def _export_summary(workbook, month, data, *, by_county):
     location=["地市","区县"] if by_county else ["地市"]
     sheet=_audit_sheet(workbook,"区县汇总" if by_county else "地市汇总",
                        ["归档月份",*location,"归档工单","覆盖状态",*(f"{r} {name}" for r,name in RULES.items()),
-                        "异常工单总计","异常工单占比"],
-                       [13,*([20]*len(location)),14,14,*([17]*len(RULES)),16,17])
+                        "异常工单总计","异常工单占比","符合稽核范围工单"],
+                       [13,*([20]*len(location)),14,14,*([17]*len(RULES)),16,17,20])
     for row in [*data["rows"],data["total"]]:
         archived=row["coverage"]["工单"]
         coverage="覆盖已确认" if row["complete"] else "试算" if archived else "暂无归档数据"
@@ -1041,7 +1095,7 @@ def _export_summary(workbook, month, data, *, by_county):
         rate=WriteOnlyCell(sheet,value=row["abnormal_rate"])
         rate.number_format="0.00%"
         sheet.append([*(_excel_cell(sheet,v) for v in (month,*area,archived,coverage)),
-                      *(row["hits"][r] for r in RULES),row["abnormal_count"],rate])
+                      *(row["hits"][r] for r in RULES),row["abnormal_count"],rate,row["coverage"].get("参与稽核",0)])
     _record_sheet(sheet, len(data["rows"]) + 1)
 
 
@@ -1073,8 +1127,8 @@ def _export_hits(workbook, conn, month, where, args, visible):
                              JOIN wo_audit_row r ON r.id=h.row_id JOIN wo_audit_evidence e ON e.id=h.evidence_id
                              ORDER BY h.city,h.county,h.rule,h.serial""",args)
     headers=["归档月份","地市","区县","规则编号","指标","工单流水号",*_DETAIL_COLUMNS.values(),
-             "命中原因","计算依据","关联工单号","数据来源"]
-    widths=[13,14,16,11,22,26,21,18,18,17,17,18,18,38,38,36,50,36,36]
+             "命中原因","计算依据","关联工单号","数据来源",*(HEADERS[key][0] for key in _DETAIL_FIELD_KEYS)]
+    widths=[13,14,16,11,22,26,21,18,18,17,17,18,18,38,38,36,50,36,36,19,19,21]
     sheet=_audit_sheet(workbook,"命中工单明细",headers,widths)
     count=0
     first_on_sheet = 0
@@ -1097,7 +1151,8 @@ def _export_hits(workbook, conn, month, where, args, visible):
             source="\n".join(f"{s['file']} / {s['sheet']} / 第{s['row']}行" for s in origins[row["row_id"]])
             basis="\n".join(f"{label}：{dump(value) if isinstance(value,(list,dict)) else value}" for label,value in evidence.items())
             values=(month,row["city"],row["county"],row["rule"],RULES[row["rule"]],row["serial"],
-                    *fields.values(),row["reason"],basis,references,source)
+                    *fields.values(),row["reason"],basis,references,source,
+                    *(raw.get(key, "") for key in _DETAIL_FIELD_KEYS))
             sheet.append([_excel_cell(sheet,v) for v in values])
             count+=1
     _record_sheet(sheet, count - first_on_sheet)
@@ -1242,9 +1297,6 @@ def detail(user,hit_id,page,size):
             member_raw = raw_rows[item["id"]]
             item_values={HEADERS[k][0]:member_raw.get(k,"") for k in
                          ("archived","clock","ended","number","modem","stb","mesh","lat","lon")}
-            if row["rule"]=="R07":
-                building=parse_address(member_raw.get("address"),item["city"],item["county"]).building_key
-                item_values["识别楼栋"]=" ".join(building) if building else ""
             related.append({"serial":item["serial"],"city":item["city"],"county":item["county"],
                             "month":item["month"],"values":item_values,"raw":_display_raw_fields(member_raw),
                             "sources":sources[item["id"]] if user["role"]=="admin" else []})

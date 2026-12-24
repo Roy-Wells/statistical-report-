@@ -256,8 +256,8 @@ function ImportSummary({item}: {item:ImportResult}) {
 function SummaryTable({data,ctx,city,onCity,onHit}: {data:Summary;ctx:Context;city:string;onCity:(s:string)=>void;onHit:(s:Selection)=>void}) {
   const rules=Object.entries(ctx.rules);
   const total=data.total;
-  const missingR05Fields = total.coverage['R05_分组字段缺失'];
-  const missingTypes = total.coverage['R08_R09_类型缺失'];
+  const missingR04Fields = total.coverage['R04_分组字段缺失'];
+  const missingTypes = total.coverage['稽核类型缺失'];
   const excluded = total.coverage['剔除换机'];
   function coverageBadge(row:SummaryRow) {
     return <span className={`rounded-full px-2 py-1 text-xs ${row.complete?'bg-emerald-50 text-emerald-800':'bg-amber-50 text-amber-900'}`}>
@@ -274,11 +274,12 @@ function SummaryTable({data,ctx,city,onCity,onHit}: {data:Summary;ctx:Context;ci
     <div className="flex flex-wrap justify-between gap-2 px-5 py-4">
       <h2 className="font-semibold text-slate-900">{city ? `${city}区县汇总`:'地市汇总'}</h2>
       <span className="text-sm text-slate-600">{data.rows.length} 个{city?'区县':'地市'} · 异常工单跨指标去重，占比以归档工单为分母
+        {total.coverage['参与稽核'] !== undefined && ` · ${number(total.coverage['参与稽核'])} 单符合稽核范围`}
         {!!excluded && ` · 已剔除 ${number(excluded)} 单换机工单`}</span>
     </div>
-    {!!(missingR05Fields || missingTypes) && <div className="border-t border-amber-100 bg-amber-50 px-5 py-3 text-sm text-amber-900">
-      {!!missingR05Fields && <p>R05 有 {number(missingR05Fields)} 单的接入号码、订单类型或产品类型缺失或无效。</p>}
-      {!!missingTypes && <p>R08 和 R09 有 {number(missingTypes)} 单无法确认宽带新装类型，暂未参与判定。</p>}
+    {!!(missingR04Fields || missingTypes) && <div className="border-t border-amber-100 bg-amber-50 px-5 py-3 text-sm text-amber-900">
+      {!!missingR04Fields && <p>R04 有 {number(missingR04Fields)} 单的接入号码、订单类型或产品类型缺失或无效。</p>}
+      {!!missingTypes && <p>有 {number(missingTypes)} 单缺少有效类型字段，未参与 11 项稽核。</p>}
     </div>}
     <Table compact headers={[city?'区县':'地市','归档工单','覆盖',...rules.map(([rule,label])=><div key={rule} className="min-w-14 whitespace-normal">
       <div className="text-xs text-blue-700">{rule}</div><div>{label}</div></div>),'异常工单总计','异常工单占比']}
@@ -364,14 +365,14 @@ function HitDetail({data,relatedPage,change}: {data:Detail;relatedPage:number;ch
 
 function QualityTable({data,page,size,change,changeSize}: {data:PageData<Issue>;page:number;size:number;change:(n:number)=>void;changeSize:(n:number)=>void}) {
   return <section className={panel}>
-    <div className="grid gap-3 p-5 md:grid-cols-2">
-      {['R02','R07'].map(rule=><div key={rule} className="rounded-lg border border-slate-200 bg-slate-50 px-4 py-3">
-        <div className="mb-1 text-sm font-semibold text-slate-900">{rule} 坐标覆盖</div>
+    <div className="p-5">
+      <div className="rounded-lg border border-slate-200 bg-slate-50 px-4 py-3">
+        <div className="mb-1 text-sm font-semibold text-slate-900">R01 坐标覆盖</div>
         <p className="text-sm text-slate-600">
-          筛选范围 {number(data.coverage?.[rule+'_范围'])} · 可参与 {number(data.coverage?.[rule+'_可参与'])}
-          <br/>坐标缺失 {number(data.coverage?.[rule+'_缺失'])} · 坐标无效 {number(data.coverage?.[rule+'_无效'])}
+          筛选范围 {number(data.coverage?.['R01_范围'])} · 可参与 {number(data.coverage?.['R01_可参与'])}
+          <br/>坐标缺失 {number(data.coverage?.['R01_缺失'])} · 坐标无效 {number(data.coverage?.['R01_无效'])}
         </p>
-      </div>)}
+      </div>
     </div>
     <Table headers={['工单流水号','地市 / 区县','异常原因','原始字段值','受影响指标','数据来源']}>
       {data.rows.map(r=><tr key={r.id}>

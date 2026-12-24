@@ -12,18 +12,14 @@ from typing import Iterable
 from .work_order_import import HEADERS, city_name, decimal, stamp, text, ticks
 
 RULES = {
-    "R01": "处理时长≥7天", "R02": "同小区坐标差异", "R03": "集中报钟",
-    "R04": "凌晨报钟", "R05": "同号同类工单≥5单", "R06": "同址多个宽带号码",
-    "R07": "同坐标不同楼栋", "R08": "30天同址≥5单", "R09": "施工时长过短",
-    "R10": "施工时段交叉", "R11": "调度次数≥5",
+    "R01": "同小区坐标差异", "R02": "集中报钟", "R03": "凌晨报钟", "R04": "同号同类工单≥5单",
+    "R05": "30天同址≥5单", "R06": "施工时长过短", "R07": "施工时段交叉",
 }
 SECOND = 1_000_000
 HOUR = 3600 * SECOND
 WINDOW = 720 * HOUR
 UNKNOWN = "区县待核实"
-REMOTE = "宽带远程销户"
-COORD_RULES = ("R02", "R07")
-SCHOOL_EXEMPT_RULES = ("R03", "R06", "R08", "R09", "R10")
+SCHOOL_EXEMPT_RULES = tuple(RULES)
 UNKNOWN_SCHOOL = "学校名称待核实"
 LIMIT = 1000
 
@@ -39,11 +35,26 @@ def _new_broadband(raw, order_type, product):
     else:
         # In the older export, 有线宽带 is in 产品类型 and 新装 is in 订单类型.
         kind, business = product, order_type if order_type != "有线宽带" else ""
-    if kind and kind != "有线宽带":
+    if kind not in {"", "#单元格错误", "有线宽带"}:
         return False
-    if not kind or not business or business == "#单元格错误":
+    if kind != "有线宽带" or business in {"", "#单元格错误"}:
         return None
-    return "新装" in business and "千里眼" not in business
+    return "新装" in business and not any(excluded in business for excluded in ("千里眼", "泛终端新装"))
+
+
+def exclusion_reason(raw):
+    if is_replacement(raw):
+        return "剔除换机"
+    if unicodedata.normalize("NFKC", text(raw.get("number"))).startswith("9"):
+        return "剔除9字开头"
+    new_broadband = _new_broadband(raw, text(raw.get("order_type")), text(raw.get("product")))
+    if new_broadband is None:
+        return "稽核类型缺失"
+    if not new_broadband:
+        return "剔除非宽带新装"
+    if school_address_fields(raw):
+        return "剔除学校宿舍"
+    return None
 
 
 def _access_account(raw):
@@ -59,6 +70,7 @@ _COMMUNITY = re.compile(r"([\u3400-\u9fffA-Za-z0-9·-]{2,40}?(?:住宅区|生活
                         r"(?=$|[^\u3400-\u9fff]|[东西南北一二三四五六七八九十号栋座幢])")
 _DIVISION = re.compile(r"^.*?(?:街道办事处|街道|乡(?=[\u3400-\u9fff])|镇(?=[\u3400-\u9fff]))")
 _SCHOOL = re.compile(r"(?:技师学院|技工学校|职业学校|校园|技校|职校|学校|学院|大学(?!生)|校区|小学|中学|高中|幼儿园|职高|中专|高专)(?:校园|校区)?")
+_DORMITORY = re.compile(r"宿舍|学生公寓|教师公寓|教职工公寓|教工公寓")
 _SCHOOL_LANDMARK = re.compile(
     r"^(?:路|大道|街|巷|城|小区|花园|住宅|科技园|产业园|创业园|(?:第[一二三四五六七八九十\d]+)?附属医院|附院"
     r"|(?:(?:[东西南北]+|正|侧)?门)?(?:对面|斜对面|旁|附近|边|后面|前面|隔壁))"
@@ -85,7 +97,7 @@ def address_text(value, city="", county=""):
 
 def is_school_address(value):
     address = re.sub(r"[\s(),，。]+", "", unicodedata.normalize("NFKC", text(value)))
-    return any(not _SCHOOL_LANDMARK.match(address[match.end():]) for match in _SCHOOL.finditer(address))
+    return bool(_SCHOOL.search(address) or _DORMITORY.search(address))
 
 
 def school_address_fields(raw):
@@ -141,14 +153,6 @@ class Address:
     @property
     def exact(self):
         return bool(self.place and (self.house or (self.building and self.room)))
-
-    @property
-    def building_key(self):
-        if self.place and self.building:
-            return self.place, self.building
-        if self.place and self.house:
-            return self.place, self.house
-        return None
 
     @property
     def label(self):
@@ -225,7 +229,6 @@ class Order:
     address: Address | None = None
     address_source: str = ""
     community: str = ""
-    building: tuple | None = None
     coords: tuple | None = None
 
 
@@ -412,7 +415,7 @@ def _spatial(rows, result, month):
         suspect = {p for i,p in enumerate(points) if adjacency[i] and
                    (not has_reference or not (good & (1<<i)))}
         pending = [r for r in rows[left:right] if r.coords in suspect and r.month == month
-                   and r.serial not in result.hits["R02"]]
+                   and r.serial not in result.hits["R01"]]
         if not pending:
             continue
         members = rows[left:right]
@@ -425,7 +428,7 @@ def _spatial(rows, result, month):
             comparable = adjacency[i] & (good if has_reference else (1<<len(points))-1)
             witness = next(r for r in members if comparable & (1<<by_point[r.coords]))
             d = distance(order.coords,witness.coords)
-            result.hits["R02"][order.serial] = Hit(
+            result.hits["R01"][order.serial] = Hit(
                 order,"偏离唯一多数区域" if has_reference else "无唯一多数区域，参与超限配对",
                 evidence,{"超限关联流水号":witness.serial,"距离米":round(d,3),
                           "本单经纬度":[str(x) for x in reversed(order.coords)],
@@ -449,7 +452,7 @@ def _overlaps(rows, result, month):
             same_or_unspecified_county = row.county == other.county or UNKNOWN in (row.county,other.county)
             if same_or_unspecified_county and (a.place,a.building,a.room,a.house)==(b.place,b.building,b.room,b.house) and _consistent(a,b):
                 continue
-            if all(r.month != month or r.serial in result.hits["R10"] for r in (row,other)):
+            if all(r.month != month or r.serial in result.hits["R07"] for r in (row,other)):
                 continue
             start, end = row.clock,min(row.ended,other.ended)
             evidence = Evidence({
@@ -457,36 +460,39 @@ def _overlaps(rows, result, month):
                 "双方工单": [{"工单":r.serial,"接入账号":_access_account(r.raw),"地址":r.county+" "+r.address.label,
                               "地址来源":r.address_source, **_format_interval(r.clock,r.ended)} for r in (other,row)]
             },(other.serial,row.serial))
-            _group_hit(result,month,"R10",(row,other),evidence,"同一装维员为不同接入账号在不同地址施工，时段重叠")
+            _group_hit(result,month,"R07",(row,other),evidence,"同一装维员为不同接入账号在不同地址施工，时段重叠")
         active.append(row)
 
 
-def evaluate(records: Iterable[tuple[str,str,str,dict]], month: str, *, r05_only=False):
+def evaluate(records: Iterable[tuple[str,str,str,dict]], month: str, *, same_type_only=False):
     result = CityAudit()
-    groups = {r:defaultdict(list) for r in ("R02","R03","R05","R06","R07","R08","R10")}
+    groups = {r:defaultdict(list) for r in ("R01","R02","R04","R05","R07")}
     for serial, city, archived_month, raw in records:
         county = text(raw.get("county")) or UNKNOWN
-        if is_replacement(raw):
-            if archived_month == month and not r05_only:
-                result.coverage[county]["剔除换机"] += 1
+        target = archived_month == month
+        excluded = exclusion_reason(raw)
+        if target and not same_type_only:
+            coverage = result.coverage[county]
+            if excluded != "剔除换机":
+                coverage["工单"] += 1
+            coverage[excluded or "参与稽核"] += 1
+            if excluded == "稽核类型缺失":
+                result.quality.append((serial, county,
+                    {"产品类型": raw.get("product",""), "订单类型": raw.get("order_type",""),
+                     "PBOSS业务类型": raw.get("business_type","")},
+                    "类型字段缺失或无效，无法确认有线宽带新装", tuple(RULES)))
+        if excluded:
             continue
         archived = ticks(raw.get("archived"))
-        clock = None if r05_only else ticks(raw.get("clock"))
-        ended = None if r05_only else ticks(raw.get("ended"))
+        clock = None if same_type_only else ticks(raw.get("clock"))
+        ended = None if same_type_only else ticks(raw.get("ended"))
         o = Order(serial,city,county,archived_month,raw,archived,clock,ended)
-        target = o.month == month
         success = text(raw.get("result")) == "安装成功"
-        remote = text(raw.get("order_type")) == REMOTE
-        if target and not r05_only:
-            result.coverage[county]["工单"] += 1
+        if target and not same_type_only:
             if county == UNKNOWN:
                 _issue(result,o,{"区县":""},"区县缺失，汇总归入区县待核实",RULES)
             if text(raw.get("result")) not in {"安装成功","安装失败"}:
                 _require(result,o,"result",False,RULES)
-            else:
-                dispatch = decimal(raw.get("dispatch"))
-                if _require(result,o,"dispatch",dispatch is not None and 0<=dispatch and dispatch==int(dispatch),("R11",)) and dispatch>=5:
-                    _single(result,month,o,"R11","调度次数达到5次",{"调度次数":int(dispatch)})
         if not success:
             continue
         number, account, product, order_type = [text(raw.get(k)) for k in ("number","account","product","order_type")]
@@ -494,112 +500,74 @@ def evaluate(records: Iterable[tuple[str,str,str,dict]], month: str, *, r05_only
             fields = {"接入号码":number,"订单类型":order_type,"产品类型":product}
             invalid = {field:value for field,value in fields.items() if value in ("", "#单元格错误")}
             if not invalid:
-                groups["R05"][city,number,product,order_type].append(o)
+                groups["R04"][city,number,product,order_type].append(o)
                 if target:
-                    result.coverage[county]["R05_可参与"] += 1
+                    result.coverage[county]["R04_可参与"] += 1
             elif target:
-                result.coverage[county]["R05_分组字段缺失"] += 1
-                _issue(result,o,invalid,"字段缺失或格式无效",("R05",))
-        if r05_only:
+                result.coverage[county]["R04_分组字段缺失"] += 1
+                _issue(result,o,invalid,"字段缺失或格式无效",("R04",))
+        if same_type_only:
             continue
-        school = bool(school_address_fields(raw))
         access_account = _access_account(raw)
-        new_broadband = False if remote or school else _new_broadband(raw, order_type, product)
-        duration_rules = ("R09", "R10") if new_broadband else ("R10",)
+        duration_rules = ("R06", "R07")
         if target:
-            created = ticks(raw.get("created"))
-            if _require(result,o,"created",created is not None,("R01",)):
-                delta = archived-created
-                if delta < 0:
-                    _issue(result,o,{"创建时间":raw.get("created"),"归档时间":raw.get("archived")},"归档早于创建",("R01",))
-                elif delta >= 168*HOUR:
-                    _single(result,month,o,"R01","归档至创建的间隔达到168小时",_format_interval(created,archived))
-            _require(result,o,"clock",clock is not None,("R04",) if school else ("R03","R04") if remote else ("R03","R04",*duration_rules))
-            if not school:
-                _require(result,o,"account",bool(account),("R03",) if remote else ("R03","R10"))
-                _require(result,o,"number",bool(number),("R03","R06"))
-                _require(result,o,"product",bool(product),("R06",))
-            _require(result,o,"order_type",bool(order_type),("R02","R07") if school else ("R02","R06","R07","R08","R09","R10"))
-            if new_broadband is None:
-                result.coverage[county]["R08_R09_类型缺失"] += 1
-                _issue(result,o,{"产品类型":product,"订单类型":order_type,"PBOSS业务类型":raw.get("business_type", "")},
-                       "字段不足，无法确认是否为有线宽带新装",("R08","R09"))
+            _require(result,o,"clock",clock is not None,("R02","R03",*duration_rules))
+            _require(result,o,"account",bool(account),("R02","R07"))
+            _require(result,o,"number",bool(number),("R02",))
             if clock is not None and clock%(24*HOUR)<6*HOUR:
-                _single(result,month,o,"R04","报钟发生在北京时间零点至六点前",{"报钟时间":stamp(clock)})
-        if not school and clock is not None and number and account:
-            groups["R03"][account].append(o)
-        if remote or not order_type:
-            continue
+                _single(result,month,o,"R03","报钟发生在北京时间零点至六点前",{"报钟时间":stamp(clock)})
+        if clock is not None and number and account:
+            groups["R02"][account].append(o)
         valid_access_account = bool(access_account and access_account != "#单元格错误")
-        if target and not school:
-            _require(result,o,"access_account" if "access_account" in raw else "number",valid_access_account,("R10",))
         if target:
-            for rule in COORD_RULES:
-                result.coverage[county][f"{rule}_范围"] += 1
+            _require(result,o,"access_account" if "access_account" in raw else "number",valid_access_account,("R07",))
+        if target:
+            result.coverage[county]["R01_范围"] += 1
         o.coords = _coords(raw)
         if o.coords is None:
             if target:
                 empty = not text(raw.get("lat")) or not text(raw.get("lon"))
-                _issue(result,o,{"纬度（维度）":raw.get("lat",""),"经度":raw.get("lon","")},"坐标缺失" if empty else "坐标无效",COORD_RULES)
-                for rule in COORD_RULES:
-                    result.coverage[county][f"{rule}_{'缺失' if empty else '无效'}"] += 1
+                _issue(result,o,{"纬度（维度）":raw.get("lat",""),"经度":raw.get("lon","")},"坐标缺失" if empty else "坐标无效",("R01",))
+                result.coverage[county][f"R01_{'缺失' if empty else '无效'}"] += 1
         else:
             o.community = (community_name(raw.get("community") or raw.get("standard"),city,county)
                            or community_name(raw.get("address"),city,county))
-            o.building = parse_address(raw.get("address"),city,county).building_key
-            for rule, value in (("R02",o.community if county!=UNKNOWN else ""),("R07",o.building)):
-                if value:
-                    if target:
-                        result.coverage[county][f"{rule}_可参与"] += 1
-                elif target:
-                    _issue(result,o,{"标准小区地址":raw.get("community") or raw.get("standard",""),
-                                     "安装地址":raw.get("address","")},"小区或区县无法可靠识别" if rule=="R02" else "实际楼栋无法可靠识别",(rule,))
             if o.community and county!=UNKNOWN:
-                groups["R02"][county,o.community].append(o)
-            if o.building:
-                groups["R07"][o.coords].append(o)
-        if school:
-            continue
+                if target:
+                    result.coverage[county]["R01_可参与"] += 1
+                groups["R01"][county,o.community].append(o)
+            elif target:
+                _issue(result,o,{"标准小区地址":raw.get("community") or raw.get("standard",""),
+                                 "安装地址":raw.get("address","")},"小区或区县无法可靠识别",("R01",))
         o.address,o.address_source,address_error = exact_address(raw,city,county)
-        eligible_r06 = product=="有线宽带" and number and not number.startswith("9")
         if o.address:
-            if eligible_r06:
-                groups["R06"][county,o.address].append(o)
-            if new_broadband:
-                groups["R08"][county,o.address].append(o)
+            groups["R05"][county,o.address].append(o)
             if clock is not None and ended is not None and ended > clock and account and valid_access_account:
-                groups["R10"][account].append(o)
+                groups["R07"][account].append(o)
         elif target:
-            address_rules = ("R10",) + (("R06",) if eligible_r06 else ()) + (("R08",) if new_broadband else ())
             _issue(result,o,{"人工干预标准地址":raw.get("standard",""),"安装地址":raw.get("address","")},
-                   address_error or "无法识别到独立门牌或房间",address_rules)
+                   address_error or "无法识别到独立门牌或房间",("R05","R07"))
         if target and _require(result,o,"ended",ended is not None,duration_rules) and clock is not None:
             elapsed = ended-clock
             if elapsed < 0:
                 _issue(result,o,{"报钟时间":raw.get("clock"),"最后一次上门安装结束时间":raw.get("ended")},
                        "安装结束早于报钟",duration_rules)
-            elif new_broadband and elapsed <= 600*SECOND:
-                _single(result,month,o,"R09","施工时长在0至10分钟内",_format_interval(clock,ended))
+            elif elapsed <= 600*SECOND:
+                _single(result,month,o,"R06","施工时长在0至10分钟内",_format_interval(clock,ended))
 
     order_time = lambda r:r.archived
-    for rows in groups["R02"].values():
+    for rows in groups["R01"].values():
         if len(rows)>1:
             _spatial(rows,result,month)
-    for account,rows in groups["R03"].items():
+    for account,rows in groups["R02"].items():
         _windows(rows,lambda r:r.clock,HOUR,"不同接入号码数",3,lambda r:text(r.raw.get("number")),
-                 result,month,"R03",lambda r:{"装维账号":account})
-    for (_,number,product,kind),rows in groups["R05"].items():
+                 result,month,"R02",lambda r:{"装维账号":account})
+    for (_,number,product,kind),rows in groups["R04"].items():
         _windows(rows,order_time,WINDOW,"不同工单数",5,lambda r:r.serial,
-                 result,month,"R05",lambda r:{"接入号码":number,"产品类型":product,"订单类型":kind})
-    for rule,count,label,value in (("R06",2,"不同接入号码数",lambda r:text(r.raw.get("number"))),
-                                   ("R07",2,"不同楼栋数",lambda r:(r.county,r.building)),
-                                   ("R08",5,"不同工单数",lambda r:r.serial)):
-        for rows in groups[rule].values():
-            def extra(r):
-                if rule=="R07":
-                    return {"坐标":[str(n) for n in reversed(r.coords)]}
-                return {"具体地址":r.address.label,"地址来源":r.address_source}
-            _windows(rows,order_time,WINDOW,label,count,value,result,month,rule,extra)
-    for rows in groups["R10"].values():
+                 result,month,"R04",lambda r:{"接入号码":number,"产品类型":product,"订单类型":kind})
+    for rows in groups["R05"].values():
+        _windows(rows,order_time,WINDOW,"不同工单数",5,lambda r:r.serial,result,month,"R05",
+                 lambda r:{"具体地址":r.address.label,"地址来源":r.address_source})
+    for rows in groups["R07"].values():
         _overlaps(rows,result,month)
     return result
